@@ -1,23 +1,18 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { Router } from 'express';
-import multer from 'multer';
+import { Hono } from 'hono';
 import { z } from 'zod';
-import { db, slugify } from '../db/database.js';
-import { requireAdmin } from '../lib/auth.js';
-import { emitStoreEvent } from '../lib/events.js';
-import { getStoreSettings } from '../lib/settings.js';
+import { type AppVariables, requireAdmin } from '../lib/auth';
+import { ensureUniqueCollectionSlug, ensureUniqueProductSlug, slugify } from '../lib/db';
+import { scheduleStoreEvent } from '../lib/events';
+import { getStoreSettings } from '../lib/settings';
 import {
   ECOMMERCE_LIMITS,
   isValidImageUrl,
   parsePositiveIntId,
-} from '../lib/validation.js';
+} from '../lib/validation';
 
-export const adminRouter = Router();
-adminRouter.use(requireAdmin);
+export const adminRoutes = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
-const uploadsDir = path.resolve(process.env.UPLOADS_DIR || 'uploads');
-fs.mkdirSync(uploadsDir, { recursive: true });
+adminRoutes.use('*', requireAdmin);
 
 const ALLOWED_MIME = new Set([
   'image/png',
@@ -27,89 +22,85 @@ const ALLOWED_MIME = new Set([
   'image/svg+xml',
 ]);
 const ALLOWED_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp', '.svg']);
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 
-const storage = multer.diskStorage({
-  destination: (_req, _file, cb) => {
-    cb(null, uploadsDir);
-  },
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase() || '.png';
-    const base = slugify(path.basename(file.originalname, ext)) || 'producto';
-    cb(null, `${Date.now()}-${base}${ext}`);
-  },
-});
+function getFileExtension(filename: string): string {
+  const dotIdx = filename.lastIndexOf('.');
+  if (dotIdx === -1) return '';
+  return filename.slice(dotIdx).toLowerCase();
+}
 
-const upload = multer({
-  storage,
-  limits: { fileSize: 5 * 1024 * 1024 },
-  fileFilter: (_req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase();
-    if (ALLOWED_MIME.has(file.mimetype) && ALLOWED_EXT.has(ext)) {
-      cb(null, true);
-    } else {
-      cb(new Error('Solo se permiten imágenes PNG, JPG, WEBP o SVG.'));
-    }
-  },
-});
+function getFileBaseName(filename: string): string {
+  const dotIdx = filename.lastIndexOf('.');
+  return dotIdx === -1 ? filename : filename.slice(0, dotIdx);
+}
 
-adminRouter.post('/upload', upload.single('image'), (req, res) => {
-  if (!req.file) {
-    res.status(400).json({ error: 'No se recibió ninguna imagen.' });
-    return;
+adminRoutes.post('/upload', async (c) => {
+  let form: FormData;
+  try {
+    form = await c.req.formData();
+  } catch {
+    return c.json({ error: 'Error al procesar el archivo adjunto.' }, 400);
   }
-  res.status(201).json({
-    url: `/uploads/${req.file.filename}`,
-    filename: req.file.filename,
+
+  const entry = form.get('image');
+  if (!entry || !(entry instanceof File)) {
+    return c.json({ error: 'No se recibió ninguna imagen.' }, 400);
+  }
+
+  if (entry.size > MAX_UPLOAD_BYTES) {
+    return c.json({ error: 'La imagen supera el límite máximo de 5 MB.' }, 400);
+  }
+
+  const ext = getFileExtension(entry.name);
+  if (!ALLOWED_MIME.has(entry.type) || !ALLOWED_EXT.has(ext)) {
+    return c.json({ error: 'Solo se permiten imágenes PNG, JPG, WEBP o SVG.' }, 400);
+  }
+
+  const base = slugify(getFileBaseName(entry.name)) || 'producto';
+  const key = `products/${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${base}${ext}`;
+
+  await c.env.UPLOADS.put(key, await entry.arrayBuffer(), {
+    httpMetadata: {
+      contentType: entry.type,
+    },
   });
+
+  return c.json(
+    {
+      url: `/uploads/${key}`,
+      filename: key,
+    },
+    201
+  );
 });
 
-adminRouter.get('/dashboard', (_req, res) => {
-  const revenueRow = db
-    .prepare(
-      "SELECT COALESCE(SUM(total), 0) AS totalRevenue FROM orders WHERE status != 'CANCELADO'"
-    )
-    .get() as { totalRevenue: number };
-
-  const pendingRow = db
-    .prepare(
+adminRoutes.get('/dashboard', async (c) => {
+  const results = await c.env.DB.batch([
+    c.env.DB.prepare("SELECT COALESCE(SUM(total), 0) AS totalRevenue FROM orders WHERE status != 'CANCELADO'"),
+    c.env.DB.prepare(
       "SELECT COUNT(*) AS count FROM orders WHERE status IN ('PENDIENTE', 'CONFIRMADO', 'EN_PREPARACION')"
-    )
-    .get() as { count: number };
-
-  const completedRow = db
-    .prepare("SELECT COUNT(*) AS count FROM orders WHERE status = 'ENTREGADO'")
-    .get() as { count: number };
-
-  const totalOrdersRow = db.prepare('SELECT COUNT(*) AS count FROM orders').get() as {
-    count: number;
-  };
-
-  const productCountRow = db
-    .prepare('SELECT COUNT(*) AS total, SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS active FROM products')
-    .get() as { total: number; active: number | null };
-
-  const lowStockProducts = db
-    .prepare(
+    ),
+    c.env.DB.prepare("SELECT COUNT(*) AS count FROM orders WHERE status = 'ENTREGADO'"),
+    c.env.DB.prepare('SELECT COUNT(*) AS count FROM orders'),
+    c.env.DB.prepare(
+      'SELECT COUNT(*) AS total, SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS active FROM products'
+    ),
+    c.env.DB.prepare(
       `SELECT id, name, slug, stock, image_url AS imageUrl, bead_size AS beadSize
        FROM products
        WHERE stock <= 10 AND is_active = 1
        ORDER BY stock ASC, id ASC
        LIMIT 6`
-    )
-    .all();
-
-  const recentOrders = db
-    .prepare(
+    ),
+    c.env.DB.prepare(
       `SELECT id, order_number AS orderNumber, customer_name AS customerName,
               customer_phone AS customerPhone, total, status, created_at AS createdAt
        FROM orders
        ORDER BY id DESC
        LIMIT 6`
-    )
-    .all();
-
-  const topProducts = db
-    .prepare(
+    ),
+    c.env.DB.prepare(
       `SELECT oi.product_name AS productName,
               SUM(oi.quantity) AS unitsSold,
               SUM(oi.line_total) AS revenue
@@ -119,14 +110,21 @@ adminRouter.get('/dashboard', (_req, res) => {
        GROUP BY oi.product_name
        ORDER BY unitsSold DESC
        LIMIT 5`
-    )
-    .all();
+    ),
+    c.env.DB.prepare('SELECT status, COUNT(*) AS count FROM orders GROUP BY status'),
+  ]);
 
-  const statusRows = db
-    .prepare('SELECT status, COUNT(*) AS count FROM orders GROUP BY status')
-    .all() as Array<{ status: string; count: number }>;
+  const revenueRow = (results[0].results[0] || {}) as { totalRevenue?: number };
+  const pendingRow = (results[1].results[0] || {}) as { count?: number };
+  const completedRow = (results[2].results[0] || {}) as { count?: number };
+  const totalOrdersRow = (results[3].results[0] || {}) as { count?: number };
+  const productCountRow = (results[4].results[0] || {}) as { total?: number; active?: number | null };
+  const lowStockProducts = results[5].results;
+  const recentOrders = results[6].results;
+  const topProducts = results[7].results;
+  const statusRows = results[8].results as Array<{ status: string; count: number }>;
 
-  res.json({
+  return c.json({
     kpis: {
       totalRevenue: Number(revenueRow.totalRevenue || 0),
       pendingOrders: Number(pendingRow.count || 0),
@@ -143,7 +141,6 @@ adminRouter.get('/dashboard', (_req, res) => {
   });
 });
 
-// ---- Productos ----
 function mapAdminProduct(row: Record<string, unknown>) {
   const price = Number(row.price);
   const discountPercent = Number(row.discount_percent || 0);
@@ -170,10 +167,12 @@ function mapAdminProduct(row: Record<string, unknown>) {
   };
 }
 
-adminRouter.get('/products', (req, res) => {
-  const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 80).toLowerCase() : '';
-  const collectionId = req.query.collectionId ? Number(req.query.collectionId) : null;
-  const active = req.query.active;
+adminRoutes.get('/products', async (c) => {
+  const rawQ = c.req.query('q');
+  const q = rawQ ? rawQ.trim().slice(0, 80).toLowerCase() : '';
+  const rawCollectionId = c.req.query('collectionId');
+  const collectionId = rawCollectionId ? Number(rawCollectionId) : null;
+  const active = c.req.query('active');
 
   const conditions: string[] = ['1=1'];
   const params: unknown[] = [];
@@ -189,17 +188,17 @@ adminRouter.get('/products', (req, res) => {
   if (active === 'true') conditions.push('p.is_active = 1');
   if (active === 'false') conditions.push('p.is_active = 0');
 
-  const rows = db
-    .prepare(
-      `SELECT p.*, c.name AS collection_name
-       FROM products p
-       LEFT JOIN collections c ON c.id = p.collection_id
-       WHERE ${conditions.join(' AND ')}
-       ORDER BY p.id DESC`
-    )
-    .all(...params);
+  const { results } = await c.env.DB.prepare(
+    `SELECT p.*, c.name AS collection_name
+     FROM products p
+     LEFT JOIN collections c ON c.id = p.collection_id
+     WHERE ${conditions.join(' AND ')}
+     ORDER BY p.id DESC`
+  )
+    .bind(...params)
+    .all<Record<string, unknown>>();
 
-  res.json(rows.map(mapAdminProduct));
+  return c.json(results.map(mapAdminProduct));
 });
 
 const productSchema = z
@@ -218,8 +217,14 @@ const productSchema = z
     price: z.coerce
       .number()
       .finite('Precio inválido.')
-      .min(ECOMMERCE_LIMITS.MIN_PRODUCT_PRICE, `El precio mínimo es S/ ${ECOMMERCE_LIMITS.MIN_PRODUCT_PRICE}.`)
-      .max(ECOMMERCE_LIMITS.MAX_PRODUCT_PRICE, `El precio máximo es S/ ${ECOMMERCE_LIMITS.MAX_PRODUCT_PRICE}.`),
+      .min(
+        ECOMMERCE_LIMITS.MIN_PRODUCT_PRICE,
+        `El precio mínimo es S/ ${ECOMMERCE_LIMITS.MIN_PRODUCT_PRICE}.`
+      )
+      .max(
+        ECOMMERCE_LIMITS.MAX_PRODUCT_PRICE,
+        `El precio máximo es S/ ${ECOMMERCE_LIMITS.MAX_PRODUCT_PRICE}.`
+      ),
     discountPercent: z.coerce
       .number()
       .int('El descuento debe ser entero.')
@@ -267,46 +272,39 @@ const productSchema = z
     }
   );
 
-function ensureUniqueProductSlug(baseText: string, ignoreId?: number): string {
-  const base = slugify(baseText) || `producto-${Date.now()}`;
-  let candidate = base;
-  let counter = 2;
-  while (true) {
-    const existing = db
-      .prepare('SELECT id FROM products WHERE slug = ?')
-      .get(candidate) as { id: number } | undefined;
-    if (!existing || existing.id === ignoreId) return candidate;
-    candidate = `${base}-${counter++}`;
+adminRoutes.post('/products', async (c) => {
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'JSON inválido en la solicitud.' }, 400);
   }
-}
 
-adminRouter.post('/products', (req, res) => {
-  const parsed = productSchema.safeParse(req.body);
+  const parsed = productSchema.safeParse(body);
   if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Datos inválidos.' });
-    return;
+    return c.json({ error: parsed.error.issues[0]?.message || 'Datos inválidos.' }, 400);
   }
 
   const d = parsed.data;
-  const collectionExists = db
-    .prepare('SELECT id FROM collections WHERE id = ?')
-    .get(d.collectionId);
+  const collectionExists = await c.env.DB.prepare('SELECT id FROM collections WHERE id = ?')
+    .bind(d.collectionId)
+    .first<{ id: number }>();
+
   if (!collectionExists) {
-    res.status(400).json({ error: 'La colección seleccionada no existe.' });
-    return;
+    return c.json({ error: 'La colección seleccionada no existe.' }, 400);
   }
 
-  const slug = ensureUniqueProductSlug(d.slug || d.name);
+  const slug = await ensureUniqueProductSlug(c.env.DB, d.slug || d.name);
 
-  const result = db
-    .prepare(
-      `INSERT INTO products (
-        name, slug, description, price, discount_percent, stock, image_url,
-        collection_id, bead_size, product_type, gift_audience, dimensions,
-        is_best_seller, is_featured, is_active
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
+  const inserted = await c.env.DB.prepare(
+    `INSERT INTO products (
+      name, slug, description, price, discount_percent, stock, image_url,
+      collection_id, bead_size, product_type, gift_audience, dimensions,
+      is_best_seller, is_featured, is_active
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    RETURNING id`
+  )
+    .bind(
       d.name,
       slug,
       d.description,
@@ -322,134 +320,142 @@ adminRouter.post('/products', (req, res) => {
       d.isBestSeller ? 1 : 0,
       d.isFeatured ? 1 : 0,
       d.isActive ? 1 : 0
-    );
-
-  const created = db
-    .prepare(
-      `SELECT p.*, c.name AS collection_name FROM products p
-       LEFT JOIN collections c ON c.id = p.collection_id WHERE p.id = ?`
     )
-    .get(Number(result.lastInsertRowid));
+    .first<{ id: number }>();
 
-  emitStoreEvent('products', { action: 'created', id: Number(result.lastInsertRowid) });
-  res.status(201).json(mapAdminProduct(created!));
+  const created = await c.env.DB.prepare(
+    `SELECT p.*, c.name AS collection_name FROM products p
+     LEFT JOIN collections c ON c.id = p.collection_id WHERE p.id = ?`
+  )
+    .bind(inserted!.id)
+    .first<Record<string, unknown>>();
+
+  scheduleStoreEvent(c, 'products', { action: 'created', id: Number(inserted!.id) });
+  return c.json(mapAdminProduct(created!), 201);
 });
 
-adminRouter.put('/products/:id', (req, res) => {
-  const id = parsePositiveIntId(req.params.id);
+adminRoutes.put('/products/:id', async (c) => {
+  const id = parsePositiveIntId(c.req.param('id'));
   if (!id) {
-    res.status(400).json({ error: 'ID de producto inválido.' });
-    return;
+    return c.json({ error: 'ID de producto inválido.' }, 400);
   }
 
-  const existing = db.prepare('SELECT id FROM products WHERE id = ?').get(id);
+  const existing = await c.env.DB.prepare('SELECT id FROM products WHERE id = ?')
+    .bind(id)
+    .first<{ id: number }>();
   if (!existing) {
-    res.status(404).json({ error: 'Producto no encontrado.' });
-    return;
+    return c.json({ error: 'Producto no encontrado.' }, 404);
   }
 
-  const parsed = productSchema.safeParse(req.body);
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'JSON inválido en la solicitud.' }, 400);
+  }
+
+  const parsed = productSchema.safeParse(body);
   if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Datos inválidos.' });
-    return;
+    return c.json({ error: parsed.error.issues[0]?.message || 'Datos inválidos.' }, 400);
   }
 
   const d = parsed.data;
-  const collectionExists = db
-    .prepare('SELECT id FROM collections WHERE id = ?')
-    .get(d.collectionId);
+  const collectionExists = await c.env.DB.prepare('SELECT id FROM collections WHERE id = ?')
+    .bind(d.collectionId)
+    .first<{ id: number }>();
   if (!collectionExists) {
-    res.status(400).json({ error: 'La colección seleccionada no existe.' });
-    return;
+    return c.json({ error: 'La colección seleccionada no existe.' }, 400);
   }
 
-  const slug = ensureUniqueProductSlug(d.slug || d.name, id);
+  const slug = await ensureUniqueProductSlug(c.env.DB, d.slug || d.name, id);
 
-  db.prepare(
+  await c.env.DB.prepare(
     `UPDATE products SET
       name = ?, slug = ?, description = ?, price = ?, discount_percent = ?,
       stock = ?, image_url = ?, collection_id = ?, bead_size = ?, product_type = ?,
       gift_audience = ?, dimensions = ?, is_best_seller = ?, is_featured = ?, is_active = ?
      WHERE id = ?`
-  ).run(
-    d.name,
-    slug,
-    d.description,
-    Number(d.price.toFixed(2)),
-    d.discountPercent,
-    d.stock,
-    d.imageUrl,
-    d.collectionId,
-    d.beadSize,
-    d.productType,
-    d.giftAudience,
-    d.dimensions,
-    d.isBestSeller ? 1 : 0,
-    d.isFeatured ? 1 : 0,
-    d.isActive ? 1 : 0,
-    id
-  );
-
-  const updated = db
-    .prepare(
-      `SELECT p.*, c.name AS collection_name FROM products p
-       LEFT JOIN collections c ON c.id = p.collection_id WHERE p.id = ?`
+  )
+    .bind(
+      d.name,
+      slug,
+      d.description,
+      Number(d.price.toFixed(2)),
+      d.discountPercent,
+      d.stock,
+      d.imageUrl,
+      d.collectionId,
+      d.beadSize,
+      d.productType,
+      d.giftAudience,
+      d.dimensions,
+      d.isBestSeller ? 1 : 0,
+      d.isFeatured ? 1 : 0,
+      d.isActive ? 1 : 0,
+      id
     )
-    .get(id);
+    .run();
 
-  emitStoreEvent('products', { action: 'updated', id });
-  res.json(mapAdminProduct(updated!));
+  const updated = await c.env.DB.prepare(
+    `SELECT p.*, c.name AS collection_name FROM products p
+     LEFT JOIN collections c ON c.id = p.collection_id WHERE p.id = ?`
+  )
+    .bind(id)
+    .first<Record<string, unknown>>();
+
+  scheduleStoreEvent(c, 'products', { action: 'updated', id });
+  return c.json(mapAdminProduct(updated!));
 });
 
-adminRouter.patch('/products/:id/toggle', (req, res) => {
-  const id = parsePositiveIntId(req.params.id);
+adminRoutes.patch('/products/:id/toggle', async (c) => {
+  const id = parsePositiveIntId(c.req.param('id'));
   if (!id) {
-    res.status(400).json({ error: 'ID de producto inválido.' });
-    return;
+    return c.json({ error: 'ID de producto inválido.' }, 400);
   }
 
-  const existing = db.prepare('SELECT id, is_active FROM products WHERE id = ?').get(id) as
-    | { id: number; is_active: number }
-    | undefined;
+  const existing = await c.env.DB.prepare('SELECT id, is_active FROM products WHERE id = ?')
+    .bind(id)
+    .first<{ id: number; is_active: number }>();
   if (!existing) {
-    res.status(404).json({ error: 'Producto no encontrado.' });
-    return;
+    return c.json({ error: 'Producto no encontrado.' }, 404);
   }
+
   const nextState = existing.is_active ? 0 : 1;
-  db.prepare('UPDATE products SET is_active = ? WHERE id = ?').run(nextState, id);
-  emitStoreEvent('products', { action: 'toggled', id, isActive: Boolean(nextState) });
-  res.json({ id, isActive: Boolean(nextState) });
+  await c.env.DB.prepare('UPDATE products SET is_active = ? WHERE id = ?')
+    .bind(nextState, id)
+    .run();
+
+  scheduleStoreEvent(c, 'products', { action: 'toggled', id, isActive: Boolean(nextState) });
+  return c.json({ id, isActive: Boolean(nextState) });
 });
 
-adminRouter.delete('/products/:id', (req, res) => {
-  const id = parsePositiveIntId(req.params.id);
+adminRoutes.delete('/products/:id', async (c) => {
+  const id = parsePositiveIntId(c.req.param('id'));
   if (!id) {
-    res.status(400).json({ error: 'ID de producto inválido.' });
-    return;
+    return c.json({ error: 'ID de producto inválido.' }, 400);
   }
 
-  const resDel = db.prepare('DELETE FROM products WHERE id = ?').run(id);
-  if (Number(resDel.changes) === 0) {
-    res.status(404).json({ error: 'Producto no encontrado.' });
-    return;
+  const resDel = await c.env.DB.prepare('DELETE FROM products WHERE id = ?').bind(id).run();
+  if (Number(resDel.meta.changes) === 0) {
+    return c.json({ error: 'Producto no encontrado.' }, 404);
   }
-  emitStoreEvent('products', { action: 'deleted', id });
-  res.json({ deleted: true, id });
+
+  scheduleStoreEvent(c, 'products', { action: 'deleted', id });
+  return c.json({ deleted: true, id });
 });
 
 // ---- Colecciones ----
-adminRouter.get('/collections', (_req, res) => {
-  const rows = db
-    .prepare(
-      `SELECT c.id, c.name, c.slug, c.icon, c.description, c.sort_order AS sortOrder,
-              COUNT(p.id) AS productCount
-       FROM collections c
-       LEFT JOIN products p ON p.collection_id = c.id
-       GROUP BY c.id
-       ORDER BY c.sort_order ASC, c.id ASC`
-    )
-    .all();
-  res.json(rows);
+adminRoutes.get('/collections', async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT c.id, c.name, c.slug, c.icon, c.description, c.sort_order AS sortOrder,
+            COUNT(p.id) AS productCount
+     FROM collections c
+     LEFT JOIN products p ON p.collection_id = c.id
+     GROUP BY c.id
+     ORDER BY c.sort_order ASC, c.id ASC`
+  ).all();
+
+  return c.json(results);
 });
 
 const collectionSchema = z.object({
@@ -459,113 +465,132 @@ const collectionSchema = z.object({
     .min(2, 'El nombre debe tener al menos 2 caracteres.')
     .max(60, 'El nombre no puede superar los 60 caracteres.'),
   slug: z.string().trim().max(80).optional(),
-  icon: z.string().trim().min(1, 'El icono es obligatorio.').max(8, 'Icono demasiado largo.').default('🎄'),
+  icon: z
+    .string()
+    .trim()
+    .min(1, 'El icono es obligatorio.')
+    .max(8, 'Icono demasiado largo.')
+    .default('🎄'),
   description: z
     .string()
     .trim()
     .max(240, 'La descripción no puede superar los 240 caracteres.')
     .optional()
     .default(''),
-  sortOrder: z.coerce.number().int().min(0, 'Orden mínimo 0.').max(999, 'Orden máximo 999.').default(0),
+  sortOrder: z.coerce
+    .number()
+    .int()
+    .min(0, 'Orden mínimo 0.')
+    .max(999, 'Orden máximo 999.')
+    .default(0),
 });
 
-function ensureUniqueCollectionSlug(baseText: string, ignoreId?: number): string {
-  const base = slugify(baseText) || `coleccion-${Date.now()}`;
-  let candidate = base;
-  let counter = 2;
-  while (true) {
-    const existing = db
-      .prepare('SELECT id FROM collections WHERE slug = ?')
-      .get(candidate) as { id: number } | undefined;
-    if (!existing || existing.id === ignoreId) return candidate;
-    candidate = `${base}-${counter++}`;
+adminRoutes.post('/collections', async (c) => {
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'JSON inválido en la solicitud.' }, 400);
   }
-}
 
-adminRouter.post('/collections', (req, res) => {
-  const parsed = collectionSchema.safeParse(req.body);
+  const parsed = collectionSchema.safeParse(body);
   if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Datos inválidos.' });
-    return;
+    return c.json({ error: parsed.error.issues[0]?.message || 'Datos inválidos.' }, 400);
   }
-  const d = parsed.data;
-  const slug = ensureUniqueCollectionSlug(d.slug || d.name);
-  const result = db
-    .prepare('INSERT INTO collections (name, slug, icon, description, sort_order) VALUES (?, ?, ?, ?, ?)')
-    .run(d.name, slug, d.icon, d.description, d.sortOrder);
 
-  const created = db
-    .prepare(
-      'SELECT id, name, slug, icon, description, sort_order AS sortOrder FROM collections WHERE id = ?'
-    )
-    .get(Number(result.lastInsertRowid));
-  emitStoreEvent('collections', { action: 'created', id: Number(result.lastInsertRowid) });
-  res.status(201).json({ ...created, productCount: 0 });
+  const d = parsed.data;
+  const slug = await ensureUniqueCollectionSlug(c.env.DB, d.slug || d.name);
+
+  const created = await c.env.DB.prepare(
+    `INSERT INTO collections (name, slug, icon, description, sort_order)
+     VALUES (?, ?, ?, ?, ?)
+     RETURNING id, name, slug, icon, description, sort_order AS sortOrder`
+  )
+    .bind(d.name, slug, d.icon, d.description, d.sortOrder)
+    .first<Record<string, unknown>>();
+
+  scheduleStoreEvent(c, 'collections', { action: 'created', id: Number(created!.id) });
+  return c.json({ ...created, productCount: 0 }, 201);
 });
 
-adminRouter.put('/collections/:id', (req, res) => {
-  const id = parsePositiveIntId(req.params.id);
+adminRoutes.put('/collections/:id', async (c) => {
+  const id = parsePositiveIntId(c.req.param('id'));
   if (!id) {
-    res.status(400).json({ error: 'ID de colección inválido.' });
-    return;
+    return c.json({ error: 'ID de colección inválido.' }, 400);
   }
 
-  const existing = db.prepare('SELECT id FROM collections WHERE id = ?').get(id);
+  const existing = await c.env.DB.prepare('SELECT id FROM collections WHERE id = ?')
+    .bind(id)
+    .first<{ id: number }>();
   if (!existing) {
-    res.status(404).json({ error: 'Colección no encontrada.' });
-    return;
+    return c.json({ error: 'Colección no encontrada.' }, 404);
   }
-  const parsed = collectionSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Datos inválidos.' });
-    return;
-  }
-  const d = parsed.data;
-  const slug = ensureUniqueCollectionSlug(d.slug || d.name, id);
-  db.prepare(
-    'UPDATE collections SET name = ?, slug = ?, icon = ?, description = ?, sort_order = ? WHERE id = ?'
-  ).run(d.name, slug, d.icon, d.description, d.sortOrder, id);
 
-  const updated = db
-    .prepare(
-      'SELECT id, name, slug, icon, description, sort_order AS sortOrder FROM collections WHERE id = ?'
-    )
-    .get(id);
-  emitStoreEvent('collections', { action: 'updated', id });
-  res.json(updated);
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'JSON inválido en la solicitud.' }, 400);
+  }
+
+  const parsed = collectionSchema.safeParse(body);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message || 'Datos inválidos.' }, 400);
+  }
+
+  const d = parsed.data;
+  const slug = await ensureUniqueCollectionSlug(c.env.DB, d.slug || d.name, id);
+
+  await c.env.DB.prepare(
+    'UPDATE collections SET name = ?, slug = ?, icon = ?, description = ?, sort_order = ? WHERE id = ?'
+  )
+    .bind(d.name, slug, d.icon, d.description, d.sortOrder, id)
+    .run();
+
+  const updated = await c.env.DB.prepare(
+    'SELECT id, name, slug, icon, description, sort_order AS sortOrder FROM collections WHERE id = ?'
+  )
+    .bind(id)
+    .first<Record<string, unknown>>();
+
+  scheduleStoreEvent(c, 'collections', { action: 'updated', id });
+  return c.json(updated);
 });
 
-adminRouter.delete('/collections/:id', (req, res) => {
-  const id = parsePositiveIntId(req.params.id);
+adminRoutes.delete('/collections/:id', async (c) => {
+  const id = parsePositiveIntId(c.req.param('id'));
   if (!id) {
-    res.status(400).json({ error: 'ID de colección inválido.' });
-    return;
+    return c.json({ error: 'ID de colección inválido.' }, 400);
   }
 
-  const countRow = db
-    .prepare('SELECT COUNT(*) AS count FROM products WHERE collection_id = ?')
-    .get(id) as { count: number };
+  const countRow = await c.env.DB.prepare(
+    'SELECT COUNT(*) AS count FROM products WHERE collection_id = ?'
+  )
+    .bind(id)
+    .first<{ count: number }>();
 
-  if (countRow.count > 0) {
-    res.status(400).json({
-      error: `No se puede eliminar porque tiene ${countRow.count} producto(s) asociado(s).`,
-    });
-    return;
+  if (countRow && Number(countRow.count) > 0) {
+    return c.json(
+      { error: `No se puede eliminar porque tiene ${countRow.count} producto(s) asociado(s).` },
+      400
+    );
   }
 
-  const del = db.prepare('DELETE FROM collections WHERE id = ?').run(id);
-  if (Number(del.changes) === 0) {
-    res.status(404).json({ error: 'Colección no encontrada.' });
-    return;
+  const del = await c.env.DB.prepare('DELETE FROM collections WHERE id = ?').bind(id).run();
+  if (Number(del.meta.changes) === 0) {
+    return c.json({ error: 'Colección no encontrada.' }, 404);
   }
-  emitStoreEvent('collections', { action: 'deleted', id });
-  res.json({ deleted: true, id });
+
+  scheduleStoreEvent(c, 'collections', { action: 'deleted', id });
+  return c.json({ deleted: true, id });
 });
 
 // ---- Pedidos ----
-adminRouter.get('/orders', (req, res) => {
-  const status = typeof req.query.status === 'string' ? req.query.status.toUpperCase() : '';
-  const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 80).toLowerCase() : '';
+adminRoutes.get('/orders', async (c) => {
+  const rawStatus = c.req.query('status');
+  const status = rawStatus ? rawStatus.toUpperCase() : '';
+  const rawQ = c.req.query('q');
+  const q = rawQ ? rawQ.trim().slice(0, 80).toLowerCase() : '';
 
   const conditions: string[] = ['1=1'];
   const params: unknown[] = [];
@@ -587,66 +612,72 @@ adminRouter.get('/orders', (req, res) => {
     params.push(`%${q}%`, `%${q}%`, `%${q}%`);
   }
 
-  const orders = db
-    .prepare(
-      `SELECT o.id, o.order_number AS orderNumber, o.customer_name AS customerName,
-              o.customer_phone AS customerPhone, o.shipping_address AS shippingAddress,
-              o.notes, o.subtotal, o.discount_total AS discountTotal, o.total,
-              o.status, o.stock_restored AS stockRestored,
-              o.whatsapp_message AS whatsappMessage, o.created_at AS createdAt
-       FROM orders o
-       WHERE ${conditions.join(' AND ')}
-       ORDER BY o.id DESC`
-    )
-    .all(...params) as Array<Record<string, unknown>>;
+  const { results: orders } = await c.env.DB.prepare(
+    `SELECT o.id, o.order_number AS orderNumber, o.customer_name AS customerName,
+            o.customer_phone AS customerPhone, o.shipping_address AS shippingAddress,
+            o.notes, o.subtotal, o.discount_total AS discountTotal, o.total,
+            o.status, o.stock_restored AS stockRestored,
+            o.whatsapp_message AS whatsappMessage, o.created_at AS createdAt
+     FROM orders o
+     WHERE ${conditions.join(' AND ')}
+     ORDER BY o.id DESC`
+  )
+    .bind(...params)
+    .all<Record<string, unknown>>();
 
-  const getItems = db.prepare(
+  if (orders.length === 0) {
+    return c.json([]);
+  }
+
+  const itemResults = await c.env.DB.batch(
+    orders.map((order) =>
+      c.env.DB.prepare(
+        `SELECT id, product_id AS productId, product_name AS productName,
+                bead_size AS beadSize, unit_price AS unitPrice, quantity, line_total AS lineTotal
+         FROM order_items WHERE order_id = ?`
+      ).bind(Number(order.id))
+    )
+  );
+
+  const enriched = orders.map((order, idx) => ({
+    ...order,
+    stockRestored: Boolean(order.stockRestored),
+    items: itemResults[idx].results,
+  }));
+
+  return c.json(enriched);
+});
+
+adminRoutes.get('/orders/:id', async (c) => {
+  const id = parsePositiveIntId(c.req.param('id'));
+  if (!id) {
+    return c.json({ error: 'ID de pedido inválido.' }, 400);
+  }
+
+  const order = await c.env.DB.prepare(
+    `SELECT id, order_number AS orderNumber, customer_name AS customerName,
+            customer_phone AS customerPhone, shipping_address AS shippingAddress,
+            notes, subtotal, discount_total AS discountTotal, total,
+            status, stock_restored AS stockRestored,
+            whatsapp_message AS whatsappMessage, created_at AS createdAt
+     FROM orders WHERE id = ?`
+  )
+    .bind(id)
+    .first<Record<string, unknown>>();
+
+  if (!order) {
+    return c.json({ error: 'Pedido no encontrado.' }, 404);
+  }
+
+  const { results: items } = await c.env.DB.prepare(
     `SELECT id, product_id AS productId, product_name AS productName,
             bead_size AS beadSize, unit_price AS unitPrice, quantity, line_total AS lineTotal
      FROM order_items WHERE order_id = ?`
-  );
+  )
+    .bind(id)
+    .all();
 
-  const enriched = orders.map((order) => ({
-    ...order,
-    stockRestored: Boolean(order.stockRestored),
-    items: getItems.all(Number(order.id)),
-  }));
-
-  res.json(enriched);
-});
-
-adminRouter.get('/orders/:id', (req, res) => {
-  const id = parsePositiveIntId(req.params.id);
-  if (!id) {
-    res.status(400).json({ error: 'ID de pedido inválido.' });
-    return;
-  }
-
-  const order = db
-    .prepare(
-      `SELECT id, order_number AS orderNumber, customer_name AS customerName,
-              customer_phone AS customerPhone, shipping_address AS shippingAddress,
-              notes, subtotal, discount_total AS discountTotal, total,
-              status, stock_restored AS stockRestored,
-              whatsapp_message AS whatsappMessage, created_at AS createdAt
-       FROM orders WHERE id = ?`
-    )
-    .get(id);
-
-  if (!order) {
-    res.status(404).json({ error: 'Pedido no encontrado.' });
-    return;
-  }
-
-  const items = db
-    .prepare(
-      `SELECT id, product_id AS productId, product_name AS productName,
-              bead_size AS beadSize, unit_price AS unitPrice, quantity, line_total AS lineTotal
-       FROM order_items WHERE order_id = ?`
-    )
-    .all(id);
-
-  res.json({
+  return c.json({
     ...order,
     stockRestored: Boolean(order.stockRestored),
     items,
@@ -658,85 +689,87 @@ const updateStatusSchema = z.object({
   restoreStock: z.boolean().optional().default(false),
 });
 
-adminRouter.patch('/orders/:id/status', (req, res) => {
-  const id = parsePositiveIntId(req.params.id);
+adminRoutes.patch('/orders/:id/status', async (c) => {
+  const id = parsePositiveIntId(c.req.param('id'));
   if (!id) {
-    res.status(400).json({ error: 'ID de pedido inválido.' });
-    return;
+    return c.json({ error: 'ID de pedido inválido.' }, 400);
   }
 
-  const parsed = updateStatusSchema.safeParse(req.body);
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'JSON inválido en la solicitud.' }, 400);
+  }
+
+  const parsed = updateStatusSchema.safeParse(body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Estado inválido.' });
-    return;
+    return c.json({ error: 'Estado inválido.' }, 400);
   }
 
-  const order = db
-    .prepare('SELECT id, status, stock_restored FROM orders WHERE id = ?')
-    .get(id) as { id: number; status: string; stock_restored: number } | undefined;
+  const order = await c.env.DB.prepare('SELECT id, status, stock_restored FROM orders WHERE id = ?')
+    .bind(id)
+    .first<{ id: number; status: string; stock_restored: number }>();
 
   if (!order) {
-    res.status(404).json({ error: 'Pedido no encontrado.' });
-    return;
+    return c.json({ error: 'Pedido no encontrado.' }, 404);
   }
 
   const { status, restoreStock } = parsed.data;
 
   if (order.status === 'CANCELADO' && status !== 'CANCELADO') {
-    res.status(400).json({ error: 'Un pedido cancelado no puede cambiar de estado.' });
-    return;
+    return c.json({ error: 'Un pedido cancelado no puede cambiar de estado.' }, 400);
   }
 
   if (order.status === 'ENTREGADO' && status === 'CANCELADO') {
-    res.status(400).json({ error: 'Un pedido ya entregado no puede cancelarse.' });
-    return;
+    return c.json({ error: 'Un pedido ya entregado no puede cancelarse.' }, 400);
   }
 
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    let stockRestored = Boolean(order.stock_restored);
+  const statements: D1PreparedStatement[] = [];
+  let stockRestored = Boolean(order.stock_restored);
 
-    if (status === 'CANCELADO' && restoreStock && !order.stock_restored) {
-      const items = db
-        .prepare('SELECT product_id, quantity FROM order_items WHERE order_id = ?')
-        .all(id) as Array<{ product_id: number | null; quantity: number }>;
+  if (status === 'CANCELADO' && restoreStock && !order.stock_restored) {
+    const { results: items } = await c.env.DB.prepare(
+      'SELECT product_id, quantity FROM order_items WHERE order_id = ?'
+    )
+      .bind(id)
+      .all<{ product_id: number | null; quantity: number }>();
 
-      const restoreStmt = db.prepare('UPDATE products SET stock = stock + ? WHERE id = ?');
-      for (const item of items) {
-        if (item.product_id) {
-          restoreStmt.run(item.quantity, item.product_id);
-        }
+    for (const item of items) {
+      if (item.product_id) {
+        statements.push(
+          c.env.DB.prepare('UPDATE products SET stock = stock + ? WHERE id = ?').bind(
+            item.quantity,
+            item.product_id
+          )
+        );
       }
-      stockRestored = true;
     }
+    stockRestored = true;
+  }
 
-    db.prepare('UPDATE orders SET status = ?, stock_restored = ? WHERE id = ?').run(
+  statements.push(
+    c.env.DB.prepare('UPDATE orders SET status = ?, stock_restored = ? WHERE id = ?').bind(
       status,
       stockRestored ? 1 : 0,
       id
-    );
+    )
+  );
 
-    db.exec('COMMIT');
-    emitStoreEvent('orders', { id, status });
-    if (stockRestored && !order.stock_restored) {
-      emitStoreEvent('products', { reason: 'stock_restored' });
-    }
-    res.json({ id, status, stockRestored });
-  } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // ignorar
-    }
-    console.error('Error actualizando pedido:', err);
-    res.status(500).json({ error: 'Error al actualizar el pedido.' });
+  await c.env.DB.batch(statements);
+
+  scheduleStoreEvent(c, 'orders', { id, status });
+  if (stockRestored && !order.stock_restored) {
+    scheduleStoreEvent(c, 'products', { reason: 'stock_restored' });
   }
+
+  return c.json({ id, status, stockRestored });
 });
 
 // ---- Configuración ----
-adminRouter.get('/settings', (_req, res) => {
-  emitStoreEvent('settings', { action: 'updated' });
-  res.json(getStoreSettings());
+adminRoutes.get('/settings', async (c) => {
+  const settings = await getStoreSettings(c.env.DB);
+  return c.json(settings);
 });
 
 const settingsSchema = z.object({
@@ -773,29 +806,39 @@ const settingsSchema = z.object({
     .optional(),
 });
 
-adminRouter.put('/settings', (req, res) => {
-  const parsed = settingsSchema.safeParse(req.body);
+adminRoutes.put('/settings', async (c) => {
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'JSON inválido en la solicitud.' }, 400);
+  }
+
+  const parsed = settingsSchema.safeParse(body);
   if (!parsed.success) {
-    res.status(400).json({
-      error: parsed.error.issues[0]?.message || 'Revisa los campos de configuración.',
-    });
-    return;
+    return c.json(
+      { error: parsed.error.issues[0]?.message || 'Revisa los campos de configuración.' },
+      400
+    );
   }
 
   const cleanWhatsapp = parsed.data.whatsapp_number.replace(/[^\d]/g, '');
-  const upsert = db.prepare(
-    'INSERT INTO store_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
-  );
-
-  for (const [key, value] of Object.entries({
+  const entries = Object.entries({
     ...parsed.data,
     whatsapp_number: cleanWhatsapp || '51987552059',
-  })) {
-    if (value !== undefined) {
-      upsert.run(key, value);
-    }
+  }).filter(([, value]) => value !== undefined);
+
+  if (entries.length > 0) {
+    await c.env.DB.batch(
+      entries.map(([key, value]) =>
+        c.env.DB.prepare(
+          'INSERT INTO store_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+        ).bind(key, String(value))
+      )
+    );
   }
 
-  emitStoreEvent('settings', { action: 'updated' });
-  res.json(getStoreSettings());
+  scheduleStoreEvent(c, 'settings', { action: 'updated' });
+  const settings = await getStoreSettings(c.env.DB);
+  return c.json(settings);
 });

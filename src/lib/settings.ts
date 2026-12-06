@@ -1,5 +1,3 @@
-import { db } from '../db/database.js';
-
 export interface StoreSettingsMap {
   store_name: string;
   store_tagline: string;
@@ -25,13 +23,16 @@ const DEFAULTS: StoreSettingsMap = {
     'Combos, adornos de árbol y kits DIY en Hama Beads con precios especiales de temporada para sorprender en esta Navidad.',
 };
 
-export function getStoreSettings(): StoreSettingsMap {
-  const rows = db.prepare('SELECT key, value FROM store_settings').all() as Array<{
-    key: string;
-    value: string;
-  }>;
+/**
+ * Loads store settings from D1 and fills missing keys with defaults.
+ */
+export async function getStoreSettings(db: D1Database): Promise<StoreSettingsMap> {
+  const { results } = await db
+    .prepare('SELECT key, value FROM store_settings')
+    .all<{ key: string; value: string }>();
+
   const result: Record<string, string> = { ...DEFAULTS };
-  for (const row of rows) {
+  for (const row of results) {
     result[row.key] = row.value;
   }
   return result as unknown as StoreSettingsMap;

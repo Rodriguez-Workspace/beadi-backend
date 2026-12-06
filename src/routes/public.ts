@@ -1,46 +1,18 @@
-import { Router } from 'express';
+import { Hono } from 'hono';
 import { z } from 'zod';
-import { db } from '../db/database.js';
-import { emitStoreEvent, registerSseClient } from '../lib/events.js';
-import { orderRateLimiter } from '../lib/rateLimit.js';
-import { getStoreSettings } from '../lib/settings.js';
+import { scheduleStoreEvent } from '../lib/events';
+import { checkRateLimit } from '../lib/rateLimit';
+import { getStoreSettings } from '../lib/settings';
 import {
   ECOMMERCE_LIMITS,
   isValidCustomerName,
   isValidPhone,
-} from '../lib/validation.js';
-import { buildWhatsappOrderMessage, buildWhatsappUrl } from '../lib/whatsapp.js';
+} from '../lib/validation';
+import { buildWhatsappOrderMessage, buildWhatsappUrl } from '../lib/whatsapp';
 
-export const publicRouter = Router();
+export const publicRoutes = new Hono<{ Bindings: Env }>();
 
-publicRouter.get('/health', (_req, res) => {
-  res.json({ status: 'ok', service: 'beadi-backend', timestamp: new Date().toISOString() });
-});
-
-publicRouter.get('/events', (req, res) => {
-  registerSseClient(req, res);
-});
-
-publicRouter.get('/settings/public', (_req, res) => {
-  res.json(getStoreSettings());
-});
-
-publicRouter.get('/collections', (_req, res) => {
-  const rows = db
-    .prepare(
-      `SELECT c.id, c.name, c.slug, c.icon, c.description, c.sort_order AS sortOrder,
-              COUNT(CASE WHEN p.is_active = 1 THEN 1 END) AS productCount
-       FROM collections c
-       LEFT JOIN products p ON p.collection_id = c.id
-       GROUP BY c.id
-       ORDER BY c.sort_order ASC, c.id ASC`
-    )
-    .all();
-
-  res.json(rows);
-});
-
-function formatProductRow(row: Record<string, unknown>) {
+export function formatProductRow(row: Record<string, unknown>) {
   const price = Number(row.price);
   const discountPercent = Number(row.discount_percent || 0);
   const finalPrice = Number((price * (1 - discountPercent / 100)).toFixed(2));
@@ -68,50 +40,72 @@ function formatProductRow(row: Record<string, unknown>) {
   };
 }
 
-publicRouter.get('/products', (req, res) => {
-  const {
-    q,
-    collection,
-    beadSize,
-    productType,
-    audience,
-    minPrice,
-    maxPrice,
-    bestSeller,
-    featured,
-    onSale,
-    sort,
-  } = req.query;
+publicRoutes.get('/health', (c) => {
+  return c.json({
+    status: 'ok',
+    service: 'beadi-backend',
+    runtime: 'cloudflare-workers',
+    timestamp: new Date().toISOString(),
+  });
+});
+
+publicRoutes.get('/settings/public', async (c) => {
+  const settings = await getStoreSettings(c.env.DB);
+  return c.json(settings);
+});
+
+publicRoutes.get('/collections', async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `SELECT c.id, c.name, c.slug, c.icon, c.description, c.sort_order AS sortOrder,
+            COUNT(CASE WHEN p.is_active = 1 THEN 1 END) AS productCount
+     FROM collections c
+     LEFT JOIN products p ON p.collection_id = c.id
+     GROUP BY c.id
+     ORDER BY c.sort_order ASC, c.id ASC`
+  ).all();
+
+  return c.json(results);
+});
+
+publicRoutes.get('/products', async (c) => {
+  const q = c.req.query('q');
+  const collection = c.req.query('collection');
+  const beadSize = c.req.query('beadSize');
+  const productType = c.req.query('productType');
+  const audience = c.req.query('audience');
+  const minPrice = c.req.query('minPrice');
+  const maxPrice = c.req.query('maxPrice');
+  const bestSeller = c.req.query('bestSeller');
+  const featured = c.req.query('featured');
+  const onSale = c.req.query('onSale');
+  const sort = c.req.query('sort');
 
   const conditions: string[] = ['p.is_active = 1'];
   const params: unknown[] = [];
 
-  if (typeof q === 'string' && q.trim()) {
+  if (q && q.trim()) {
     const cleanQuery = q.trim().slice(0, 80);
     conditions.push('(LOWER(p.name) LIKE ? OR LOWER(p.description) LIKE ?)');
     const term = `%${cleanQuery.toLowerCase()}%`;
     params.push(term, term);
   }
 
-  if (typeof collection === 'string' && collection.trim() && collection !== 'all') {
+  if (collection && collection.trim() && collection !== 'all') {
     conditions.push('c.slug = ?');
     params.push(collection.trim().slice(0, 80));
   }
 
-  if (typeof beadSize === 'string' && ['MINI', 'MIDI'].includes(beadSize.toUpperCase())) {
+  if (beadSize && ['MINI', 'MIDI'].includes(beadSize.toUpperCase())) {
     conditions.push('p.bead_size = ?');
     params.push(beadSize.toUpperCase());
   }
 
-  if (
-    typeof productType === 'string' &&
-    ['FIGURE', 'DIY_KIT', 'PACK'].includes(productType.toUpperCase())
-  ) {
+  if (productType && ['FIGURE', 'DIY_KIT', 'PACK'].includes(productType.toUpperCase())) {
     conditions.push('p.product_type = ?');
     params.push(productType.toUpperCase());
   }
 
-  if (typeof audience === 'string' && ['KIDS', 'ADULTS', 'ALL'].includes(audience.toUpperCase())) {
+  if (audience && ['KIDS', 'ADULTS', 'ALL'].includes(audience.toUpperCase())) {
     const aud = audience.toUpperCase();
     if (aud !== 'ALL') {
       conditions.push("(p.gift_audience = ? OR p.gift_audience = 'ALL')");
@@ -122,27 +116,24 @@ publicRouter.get('/products', (req, res) => {
   let parsedMinPrice: number | null = null;
   let parsedMaxPrice: number | null = null;
 
-  if (typeof minPrice === 'string' && minPrice.trim() !== '') {
+  if (minPrice !== undefined && minPrice.trim() !== '') {
     const val = Number(minPrice);
     if (Number.isNaN(val) || val < 0 || val > 10000) {
-      res.status(400).json({ error: 'El precio mínimo de búsqueda debe estar entre 0 y 10000.' });
-      return;
+      return c.json({ error: 'El precio mínimo de búsqueda debe estar entre 0 y 10000.' }, 400);
     }
     parsedMinPrice = val;
   }
 
-  if (typeof maxPrice === 'string' && maxPrice.trim() !== '') {
+  if (maxPrice !== undefined && maxPrice.trim() !== '') {
     const val = Number(maxPrice);
     if (Number.isNaN(val) || val < 0 || val > 10000) {
-      res.status(400).json({ error: 'El precio máximo de búsqueda debe estar entre 0 y 10000.' });
-      return;
+      return c.json({ error: 'El precio máximo de búsqueda debe estar entre 0 y 10000.' }, 400);
     }
     parsedMaxPrice = val;
   }
 
   if (parsedMinPrice !== null && parsedMaxPrice !== null && parsedMinPrice > parsedMaxPrice) {
-    res.status(400).json({ error: 'El precio mínimo no puede ser mayor al precio máximo.' });
-    return;
+    return c.json({ error: 'El precio mínimo no puede ser mayor al precio máximo.' }, 400);
   }
 
   const finalPriceSql = '(p.price * (1 - p.discount_percent / 100.0))';
@@ -183,39 +174,41 @@ publicRouter.get('/products', (req, res) => {
     ORDER BY ${orderBy}
   `;
 
-  const rows = db.prepare(sql).all(...params);
-  res.json(rows.map(formatProductRow));
+  const { results } = await c.env.DB.prepare(sql)
+    .bind(...params)
+    .all<Record<string, unknown>>();
+
+  return c.json(results.map(formatProductRow));
 });
 
-publicRouter.get('/products/:slug', (req, res) => {
-  const slug = req.params.slug.trim().slice(0, 120);
-  const row = db
-    .prepare(
-      `SELECT p.*, c.name AS collection_name, c.slug AS collection_slug
-       FROM products p
-       JOIN collections c ON c.id = p.collection_id
-       WHERE p.slug = ? AND p.is_active = 1`
-    )
-    .get(slug);
+publicRoutes.get('/products/:slug', async (c) => {
+  const slug = c.req.param('slug').trim().slice(0, 120);
+  const row = await c.env.DB.prepare(
+    `SELECT p.*, c.name AS collection_name, c.slug AS collection_slug
+     FROM products p
+     JOIN collections c ON c.id = p.collection_id
+     WHERE p.slug = ? AND p.is_active = 1`
+  )
+    .bind(slug)
+    .first<Record<string, unknown>>();
 
   if (!row) {
-    res.status(404).json({ error: 'Producto no encontrado.' });
-    return;
+    return c.json({ error: 'Producto no encontrado.' }, 404);
   }
 
   const product = formatProductRow(row);
-  const relatedRows = db
-    .prepare(
-      `SELECT p.*, c.name AS collection_name, c.slug AS collection_slug
-       FROM products p
-       JOIN collections c ON c.id = p.collection_id
-       WHERE p.is_active = 1 AND p.id != ?
-       ORDER BY (p.collection_id = ?) DESC, p.is_best_seller DESC, p.id DESC
-       LIMIT 4`
-    )
-    .all(product.id, product.collectionId);
+  const { results: relatedRows } = await c.env.DB.prepare(
+    `SELECT p.*, c.name AS collection_name, c.slug AS collection_slug
+     FROM products p
+     JOIN collections c ON c.id = p.collection_id
+     WHERE p.is_active = 1 AND p.id != ?
+     ORDER BY (p.collection_id = ?) DESC, p.is_best_seller DESC, p.id DESC
+     LIMIT 4`
+  )
+    .bind(product.id, product.collectionId)
+    .all<Record<string, unknown>>();
 
-  res.json({
+  return c.json({
     product,
     related: relatedRows.map(formatProductRow),
   });
@@ -229,16 +222,23 @@ const cartValidateSchema = z.object({
         quantity: z.coerce.number().int().min(1),
       })
     )
-    .max(ECOMMERCE_LIMITS.MAX_CART_DISTINCT_ITEMS, `Máximo ${ECOMMERCE_LIMITS.MAX_CART_DISTINCT_ITEMS} productos distintos por carrito.`),
+    .max(
+      ECOMMERCE_LIMITS.MAX_CART_DISTINCT_ITEMS,
+      `Máximo ${ECOMMERCE_LIMITS.MAX_CART_DISTINCT_ITEMS} productos distintos por carrito.`
+    ),
 });
 
-publicRouter.post('/cart/validate', (req, res) => {
-  const parsed = cartValidateSchema.safeParse(req.body);
+publicRoutes.post('/cart/validate', async (c) => {
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'JSON inválido en la solicitud.' }, 400);
+  }
+
+  const parsed = cartValidateSchema.safeParse(body);
   if (!parsed.success) {
-    res.status(400).json({
-      error: parsed.error.issues[0]?.message || 'Carrito inválido.',
-    });
-    return;
+    return c.json({ error: parsed.error.issues[0]?.message || 'Carrito inválido.' }, 400);
   }
 
   const grouped = new Map<number, number>();
@@ -259,14 +259,14 @@ publicRouter.post('/cart/validate', (req, res) => {
   }> = [];
 
   for (const [productId, requestedQuantity] of grouped.entries()) {
-    const row = db
-      .prepare(
-        `SELECT p.*, c.name AS collection_name, c.slug AS collection_slug
-         FROM products p
-         JOIN collections c ON c.id = p.collection_id
-         WHERE p.id = ?`
-      )
-      .get(productId);
+    const row = await c.env.DB.prepare(
+      `SELECT p.*, c.name AS collection_name, c.slug AS collection_slug
+       FROM products p
+       JOIN collections c ON c.id = p.collection_id
+       WHERE p.id = ?`
+    )
+      .bind(productId)
+      .first<Record<string, unknown>>();
 
     if (!row || !row.is_active) {
       valid = false;
@@ -318,7 +318,7 @@ publicRouter.post('/cart/validate', (req, res) => {
     });
   }
 
-  res.json({
+  return c.json({
     valid,
     warnings: Array.from(new Set(warnings)),
     items: validatedItems,
@@ -380,127 +380,192 @@ const createOrderSchema = z.object({
     ),
 });
 
-publicRouter.post('/orders', (req, res, next) => {
-  const parsed = createOrderSchema.safeParse(req.body);
+async function restoreDecrementedStock(
+  db: D1Database,
+  itemsToRestore: Array<{ productId: number; quantity: number }>
+): Promise<void> {
+  if (itemsToRestore.length === 0) return;
+  try {
+    await db.batch(
+      itemsToRestore.map((item) =>
+        db.prepare('UPDATE products SET stock = stock + ? WHERE id = ?').bind(item.quantity, item.productId)
+      )
+    );
+  } catch (err) {
+    console.error(
+      JSON.stringify({
+        message: 'failed to restore stock after order rollback',
+        error: err instanceof Error ? err.message : String(err),
+      })
+    );
+  }
+}
+
+publicRoutes.post('/orders', async (c) => {
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'JSON inválido en la solicitud.' }, 400);
+  }
+
+  const parsed = createOrderSchema.safeParse(body);
   if (!parsed.success) {
-    res.status(400).json({
-      error: parsed.error.issues[0]?.message || 'Datos de pedido inválidos.',
-    });
-    return;
+    return c.json({ error: parsed.error.issues[0]?.message || 'Datos de pedido inválidos.' }, 400);
   }
 
   const { customerName, customerPhone, shippingAddress, notes, items } = parsed.data;
-  const settings = getStoreSettings();
 
-  // Consolidar cantidades por productId en caso vengan repetidos
   const grouped = new Map<number, number>();
   let totalRequestedUnits = 0;
   for (const item of items) {
     const nextQty = (grouped.get(item.productId) || 0) + item.quantity;
     if (nextQty > ECOMMERCE_LIMITS.MAX_QTY_PER_ITEM) {
-      res.status(400).json({
-        error: `No puedes pedir más de ${ECOMMERCE_LIMITS.MAX_QTY_PER_ITEM} unidades de un mismo producto.`,
-      });
-      return;
+      return c.json(
+        { error: `No puedes pedir más de ${ECOMMERCE_LIMITS.MAX_QTY_PER_ITEM} unidades de un mismo producto.` },
+        400
+      );
     }
     grouped.set(item.productId, nextQty);
     totalRequestedUnits += item.quantity;
   }
 
   if (totalRequestedUnits > ECOMMERCE_LIMITS.MAX_TOTAL_UNITS_PER_ORDER) {
-    res.status(400).json({
-      error: `El pedido supera el límite de ${ECOMMERCE_LIMITS.MAX_TOTAL_UNITS_PER_ORDER} unidades totales por compra.`,
-    });
-    return;
+    return c.json(
+      { error: `El pedido supera el límite de ${ECOMMERCE_LIMITS.MAX_TOTAL_UNITS_PER_ORDER} unidades totales por compra.` },
+      400
+    );
   }
 
-  orderRateLimiter(req, res, () => {
-    void next;
-    try {
-      db.exec('BEGIN IMMEDIATE');
+  const ip =
+    c.req.header('CF-Connecting-IP') ||
+    c.req.header('X-Forwarded-For')?.split(',')[0]?.trim() ||
+    'local';
+  const rate = await checkRateLimit(c.env.DB, `orders:${ip}`, 10 * 60 * 1000, 5);
+  if (!rate.allowed) {
+    c.header('Retry-After', String(rate.retryAfterSeconds));
+    return c.json(
+      {
+        error:
+          'Has enviado demasiados pedidos seguidos. Por favor espera unos minutos antes de intentar nuevamente.',
+      },
+      429
+    );
+  }
 
-    const preparedItems: Array<{
-      productId: number;
-      productName: string;
-      beadSize: string;
-      unitPrice: number;
-      quantity: number;
-      lineTotal: number;
-      baseLineTotal: number;
-    }> = [];
+  const settings = await getStoreSettings(c.env.DB);
+  const preparedItems: Array<{
+    productId: number;
+    productName: string;
+    beadSize: string;
+    unitPrice: number;
+    quantity: number;
+    lineTotal: number;
+    baseLineTotal: number;
+  }> = [];
 
-    let subtotal = 0;
-    let total = 0;
+  let subtotal = 0;
+  let total = 0;
 
-    for (const [productId, quantity] of grouped.entries()) {
-      const product = db
-        .prepare('SELECT id, name, price, discount_percent, stock, bead_size, is_active FROM products WHERE id = ?')
-        .get(productId) as
-        | {
-            id: number;
-            name: string;
-            price: number;
-            discount_percent: number;
-            stock: number;
-            bead_size: string;
-            is_active: number;
-          }
-        | undefined;
+  for (const [productId, quantity] of grouped.entries()) {
+    const product = await c.env.DB.prepare(
+      'SELECT id, name, price, discount_percent, stock, bead_size, is_active FROM products WHERE id = ?'
+    )
+      .bind(productId)
+      .first<{
+        id: number;
+        name: string;
+        price: number;
+        discount_percent: number;
+        stock: number;
+        bead_size: string;
+        is_active: number;
+      }>();
 
-      if (!product || !product.is_active) {
-        db.exec('ROLLBACK');
-        res.status(400).json({ error: `Uno de los productos seleccionados ya no está disponible.` });
-        return;
-      }
-
-      if (product.stock < quantity) {
-        db.exec('ROLLBACK');
-        res.status(400).json({
-          error: `Stock insuficiente para "${product.name}". Disponibles: ${product.stock}.`,
-        });
-        return;
-      }
-
-      const unitPrice = Number((product.price * (1 - product.discount_percent / 100)).toFixed(2));
-      const baseLineTotal = Number((product.price * quantity).toFixed(2));
-      const lineTotal = Number((unitPrice * quantity).toFixed(2));
-
-      subtotal += baseLineTotal;
-      total += lineTotal;
-
-      preparedItems.push({
-        productId: product.id,
-        productName: product.name,
-        beadSize: product.bead_size,
-        unitPrice,
-        quantity,
-        lineTotal,
-        baseLineTotal,
-      });
+    if (!product || !product.is_active) {
+      return c.json({ error: 'Uno de los productos seleccionados ya no está disponible.' }, 400);
     }
 
-    subtotal = Number(subtotal.toFixed(2));
-    total = Number(total.toFixed(2));
-    const discountTotal = Number((subtotal - total).toFixed(2));
-
-    if (total < ECOMMERCE_LIMITS.MIN_ORDER_TOTAL_PEN) {
-      db.exec('ROLLBACK');
-      res.status(400).json({
-        error: `El monto mínimo de compra es S/ ${ECOMMERCE_LIMITS.MIN_ORDER_TOTAL_PEN.toFixed(2)}.`,
-      });
-      return;
+    if (product.stock < quantity) {
+      return c.json(
+        { error: `Stock insuficiente para "${product.name}". Disponibles: ${product.stock}.` },
+        400
+      );
     }
 
-    if (total > ECOMMERCE_LIMITS.MAX_ORDER_TOTAL_PEN) {
-      db.exec('ROLLBACK');
-      res.status(400).json({
+    const unitPrice = Number((product.price * (1 - product.discount_percent / 100)).toFixed(2));
+    const baseLineTotal = Number((product.price * quantity).toFixed(2));
+    const lineTotal = Number((unitPrice * quantity).toFixed(2));
+
+    subtotal += baseLineTotal;
+    total += lineTotal;
+
+    preparedItems.push({
+      productId: product.id,
+      productName: product.name,
+      beadSize: product.bead_size,
+      unitPrice,
+      quantity,
+      lineTotal,
+      baseLineTotal,
+    });
+  }
+
+  subtotal = Number(subtotal.toFixed(2));
+  total = Number(total.toFixed(2));
+  const discountTotal = Number((subtotal - total).toFixed(2));
+
+  if (total < ECOMMERCE_LIMITS.MIN_ORDER_TOTAL_PEN) {
+    return c.json(
+      { error: `El monto mínimo de compra es S/ ${ECOMMERCE_LIMITS.MIN_ORDER_TOTAL_PEN.toFixed(2)}.` },
+      400
+    );
+  }
+
+  if (total > ECOMMERCE_LIMITS.MAX_ORDER_TOTAL_PEN) {
+    return c.json(
+      {
         error: `El monto máximo por pedido web es S/ ${ECOMMERCE_LIMITS.MAX_ORDER_TOTAL_PEN.toFixed(2)}. Para pedidos mayores contáctanos directo por WhatsApp.`,
-      });
-      return;
-    }
+      },
+      400
+    );
+  }
 
-    const lastOrder = db.prepare('SELECT MAX(id) AS maxId FROM orders').get() as { maxId: number | null };
-    const nextNum = (lastOrder.maxId || 0) + 1;
+  // Atomic conditional stock decrement across all items
+  const decrementResults = await c.env.DB.batch(
+    preparedItems.map((item) =>
+      c.env.DB.prepare(
+        'UPDATE products SET stock = stock - ? WHERE id = ? AND is_active = 1 AND stock >= ?'
+      ).bind(item.quantity, item.productId, item.quantity)
+    )
+  );
+
+  const succeededDecrements: Array<{ productId: number; quantity: number }> = [];
+  let stockConflictItem: string | null = null;
+  decrementResults.forEach((res, idx) => {
+    if (res.meta.changes === 1) {
+      succeededDecrements.push({
+        productId: preparedItems[idx].productId,
+        quantity: preparedItems[idx].quantity,
+      });
+    } else if (!stockConflictItem) {
+      stockConflictItem = preparedItems[idx].productName;
+    }
+  });
+
+  if (stockConflictItem) {
+    await restoreDecrementedStock(c.env.DB, succeededDecrements);
+    return c.json(
+      { error: `Stock insuficiente para "${stockConflictItem}". Intenta actualizar tu carrito.` },
+      400
+    );
+  }
+
+  try {
+    const lastOrder = await c.env.DB.prepare('SELECT MAX(id) AS maxId FROM orders').first<{
+      maxId: number | null;
+    }>();
+    const nextNum = (lastOrder?.maxId || 0) + 1;
     const orderNumber = `BD-2026-${String(nextNum).padStart(4, '0')}`;
 
     const whatsappMessage = buildWhatsappOrderMessage({
@@ -519,14 +584,14 @@ publicRouter.post('/orders', (req, res, next) => {
       items: preparedItems,
     });
 
-    const insertOrder = db
-      .prepare(
-        `INSERT INTO orders (
-          order_number, customer_name, customer_phone, shipping_address,
-          notes, subtotal, discount_total, total, status, whatsapp_message
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDIENTE', ?)`
-      )
-      .run(
+    const insertedOrder = await c.env.DB.prepare(
+      `INSERT INTO orders (
+        order_number, customer_name, customer_phone, shipping_address,
+        notes, subtotal, discount_total, total, status, whatsapp_message
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDIENTE', ?)
+      RETURNING id`
+    )
+      .bind(
         orderNumber,
         customerName,
         customerPhone,
@@ -536,60 +601,65 @@ publicRouter.post('/orders', (req, res, next) => {
         discountTotal,
         total,
         whatsappMessage
-      );
+      )
+      .first<{ id: number }>();
 
-    const orderId = Number(insertOrder.lastInsertRowid);
-    const insertItem = db.prepare(
-      `INSERT INTO order_items (order_id, product_id, product_name, bead_size, unit_price, quantity, line_total)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    );
-    const decrementStock = db.prepare('UPDATE products SET stock = stock - ? WHERE id = ?');
-
-    for (const item of preparedItems) {
-      insertItem.run(
-        orderId,
-        item.productId,
-        item.productName,
-        item.beadSize,
-        item.unitPrice,
-        item.quantity,
-        item.lineTotal
-      );
-      decrementStock.run(item.quantity, item.productId);
+    if (!insertedOrder) {
+      throw new Error('Failed to create order row.');
     }
 
-    db.exec('COMMIT');
+    const orderId = Number(insertedOrder.id);
 
-    emitStoreEvent('products', { reason: 'order_created' });
-    emitStoreEvent('orders', { orderId, orderNumber });
+    await c.env.DB.batch(
+      preparedItems.map((item) =>
+        c.env.DB.prepare(
+          `INSERT INTO order_items (order_id, product_id, product_name, bead_size, unit_price, quantity, line_total)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          orderId,
+          item.productId,
+          item.productName,
+          item.beadSize,
+          item.unitPrice,
+          item.quantity,
+          item.lineTotal
+        )
+      )
+    );
+
+    scheduleStoreEvent(c, 'products', { reason: 'order_created' });
+    scheduleStoreEvent(c, 'orders', { orderId, orderNumber });
 
     const whatsappUrl = buildWhatsappUrl(settings.whatsapp_number, whatsappMessage);
 
-    res.status(201).json({
-      order: {
-        id: orderId,
-        orderNumber,
-        customerName,
-        customerPhone,
-        shippingAddress,
-        notes,
-        subtotal,
-        discountTotal,
-        total,
-        status: 'PENDIENTE',
+    return c.json(
+      {
+        order: {
+          id: orderId,
+          orderNumber,
+          customerName,
+          customerPhone,
+          shippingAddress,
+          notes,
+          subtotal,
+          discountTotal,
+          total,
+          status: 'PENDIENTE',
+        },
+        items: preparedItems,
+        whatsappMessage,
+        whatsappUrl,
       },
-      items: preparedItems,
-      whatsappMessage,
-      whatsappUrl,
-    });
+      201
+    );
   } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // ignorar si no había transacción activa
-    }
-    console.error('Error al crear pedido:', err);
-    res.status(500).json({ error: 'No se pudo registrar el pedido.' });
+    await restoreDecrementedStock(c.env.DB, succeededDecrements);
+    console.error(
+      JSON.stringify({
+        message: 'failed to register order',
+        error: err instanceof Error ? err.message : String(err),
+      })
+    );
+    return c.json({ error: 'No se pudo registrar el pedido.' }, 500);
   }
-  });
 });

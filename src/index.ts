@@ -1,74 +1,104 @@
-import 'dotenv/config';
-import path from 'node:path';
-import cors from 'cors';
-import express from 'express';
-import multer from 'multer';
-import { runSeed } from './db/seed.js';
-import { adminRouter } from './routes/admin.js';
-import { authRouter } from './routes/auth.js';
-import { publicRouter } from './routes/public.js';
+import { Hono } from 'hono';
+import { cors } from 'hono/cors';
+import { adminRoutes } from './routes/admin';
+import { authRoutes } from './routes/auth';
+import { publicRoutes } from './routes/public';
 
-const PORT = Number(process.env.PORT || 4000);
-const allowedOrigins = (process.env.CORS_ORIGINS || 'http://localhost:3000,http://localhost:3001')
-  .split(',')
-  .map((o) => o.trim())
-  .filter(Boolean);
+export { CatalogHub } from './durable/CatalogHub';
 
-// Inicializar esquema y datos iniciales si está vacío
-runSeed(false);
+const app = new Hono<{ Bindings: Env }>();
 
-const app = express();
-
-app.use((_req, res, next) => {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'DENY');
-  next();
-});
-
-const isProd = process.env.NODE_ENV === 'production';
-
-app.use(
-  cors({
-    origin: (origin, callback) => {
-      if (!origin || allowedOrigins.includes(origin) || !isProd) {
-        callback(null, true);
-      } else {
-        callback(new Error('Origen no permitido por CORS.'));
+function matchesCorsPattern(origin: string, allowedList: string[]): boolean {
+  for (const pattern of allowedList) {
+    if (pattern === '*') return true;
+    if (pattern === origin) return true;
+    if (pattern.includes('*')) {
+      const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^.]+');
+      if (new RegExp(`^${escaped}$`).test(origin)) {
+        return true;
       }
-    },
-    credentials: true,
-  })
-);
-app.use(express.json({ limit: '1mb' }));
-
-// Servir imágenes semilla del repositorio y luego imágenes subidas (soporta volumen persistente)
-app.use('/uploads/seed', express.static(path.resolve('uploads/seed')));
-app.use('/uploads', express.static(path.resolve(process.env.UPLOADS_DIR || 'uploads')));
-
-app.use('/api', publicRouter);
-app.use('/api/auth', authRouter);
-app.use('/api/admin', adminRouter);
-
-app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
-  if (err instanceof multer.MulterError) {
-    if (err.code === 'LIMIT_FILE_SIZE') {
-      res.status(400).json({ error: 'La imagen supera el límite máximo de 5 MB.' });
-      return;
     }
-    res.status(400).json({ error: 'Error al procesar el archivo adjunto.' });
-    return;
+  }
+  return false;
+}
+
+app.use('*', async (c, next) => {
+  await next();
+  c.header('X-Content-Type-Options', 'nosniff');
+  c.header('X-Frame-Options', 'DENY');
+});
+
+app.use('*', (c, next) => {
+  const allowedList = (
+    c.env.CORS_ORIGINS || 'http://localhost:3000,http://localhost:3001,https://*.vercel.app'
+  )
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+
+  const middleware = cors({
+    origin: (origin) => {
+      if (!origin) return '*';
+      return matchesCorsPattern(origin, allowedList) ? origin : '';
+    },
+    allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowHeaders: ['Content-Type', 'Authorization'],
+    credentials: true,
+  });
+
+  return middleware(c, next);
+});
+
+// Servir imágenes subidas desde R2
+app.get('/uploads/*', async (c) => {
+  const prefix = '/uploads/';
+  const rawPath = c.req.path.startsWith(prefix) ? c.req.path.slice(prefix.length) : '';
+  const key = decodeURIComponent(rawPath);
+
+  if (!key || key.includes('..') || !/^[a-zA-Z0-9/_\-.]+$/.test(key)) {
+    return c.json({ error: 'Archivo no válido.' }, 400);
   }
 
-  if (err instanceof SyntaxError && 'body' in err) {
-    res.status(400).json({ error: 'JSON inválido en la solicitud.' });
-    return;
+  const obj = await c.env.UPLOADS.get(key);
+  if (!obj) {
+    return c.json({ error: 'Imagen no encontrada.' }, 404);
   }
 
-  console.error(err);
+  const headers = new Headers();
+  obj.writeHttpMetadata(headers);
+  if (!headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/octet-stream');
+  }
+  headers.set('ETag', obj.httpEtag);
+  headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+  headers.set('Access-Control-Allow-Origin', '*');
+
+  return new Response(obj.body, { headers });
+});
+
+// WebSocket en tiempo real vía Durable Object CatalogHub
+app.get('/api/ws', (c) => {
+  const stub = c.env.CATALOG_HUB.getByName('global-store');
+  return stub.fetch(c.req.raw);
+});
+
+app.route('/api', publicRoutes);
+app.route('/api/auth', authRoutes);
+app.route('/api/admin', adminRoutes);
+
+app.onError((err, c) => {
+  console.error(
+    JSON.stringify({
+      message: 'unhandled worker error',
+      path: c.req.path,
+      method: c.req.method,
+      error: err instanceof Error ? err.message : String(err),
+    })
+  );
   const message = err instanceof Error ? err.message : 'Error en la solicitud.';
-  res.status(400).json({ error: message });
+  return c.json({ error: message }, 500);
 });
 
-app.listen(PORT, () => {
-  console.log(`beadi-backend escuchando en http://localhost:${PORT}`);
-});
+export default {
+  fetch: app.fetch,
+} satisfies ExportedHandler<Env>;
