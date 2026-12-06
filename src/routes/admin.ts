@@ -5,6 +5,7 @@ import multer from 'multer';
 import { z } from 'zod';
 import { db, slugify } from '../db/database.js';
 import { requireAdmin } from '../lib/auth.js';
+import { emitStoreEvent } from '../lib/events.js';
 import { getStoreSettings } from '../lib/settings.js';
 import {
   ECOMMERCE_LIMITS,
@@ -330,6 +331,7 @@ adminRouter.post('/products', (req, res) => {
     )
     .get(Number(result.lastInsertRowid));
 
+  emitStoreEvent('products', { action: 'created', id: Number(result.lastInsertRowid) });
   res.status(201).json(mapAdminProduct(created!));
 });
 
@@ -395,6 +397,7 @@ adminRouter.put('/products/:id', (req, res) => {
     )
     .get(id);
 
+  emitStoreEvent('products', { action: 'updated', id });
   res.json(mapAdminProduct(updated!));
 });
 
@@ -414,6 +417,7 @@ adminRouter.patch('/products/:id/toggle', (req, res) => {
   }
   const nextState = existing.is_active ? 0 : 1;
   db.prepare('UPDATE products SET is_active = ? WHERE id = ?').run(nextState, id);
+  emitStoreEvent('products', { action: 'toggled', id, isActive: Boolean(nextState) });
   res.json({ id, isActive: Boolean(nextState) });
 });
 
@@ -429,6 +433,7 @@ adminRouter.delete('/products/:id', (req, res) => {
     res.status(404).json({ error: 'Producto no encontrado.' });
     return;
   }
+  emitStoreEvent('products', { action: 'deleted', id });
   res.json({ deleted: true, id });
 });
 
@@ -494,6 +499,7 @@ adminRouter.post('/collections', (req, res) => {
       'SELECT id, name, slug, icon, description, sort_order AS sortOrder FROM collections WHERE id = ?'
     )
     .get(Number(result.lastInsertRowid));
+  emitStoreEvent('collections', { action: 'created', id: Number(result.lastInsertRowid) });
   res.status(201).json({ ...created, productCount: 0 });
 });
 
@@ -525,6 +531,7 @@ adminRouter.put('/collections/:id', (req, res) => {
       'SELECT id, name, slug, icon, description, sort_order AS sortOrder FROM collections WHERE id = ?'
     )
     .get(id);
+  emitStoreEvent('collections', { action: 'updated', id });
   res.json(updated);
 });
 
@@ -551,6 +558,7 @@ adminRouter.delete('/collections/:id', (req, res) => {
     res.status(404).json({ error: 'Colección no encontrada.' });
     return;
   }
+  emitStoreEvent('collections', { action: 'deleted', id });
   res.json({ deleted: true, id });
 });
 
@@ -709,6 +717,10 @@ adminRouter.patch('/orders/:id/status', (req, res) => {
     );
 
     db.exec('COMMIT');
+    emitStoreEvent('orders', { id, status });
+    if (stockRestored && !order.stock_restored) {
+      emitStoreEvent('products', { reason: 'stock_restored' });
+    }
     res.json({ id, status, stockRestored });
   } catch (err) {
     try {
@@ -723,6 +735,7 @@ adminRouter.patch('/orders/:id/status', (req, res) => {
 
 // ---- Configuración ----
 adminRouter.get('/settings', (_req, res) => {
+  emitStoreEvent('settings', { action: 'updated' });
   res.json(getStoreSettings());
 });
 
@@ -783,5 +796,6 @@ adminRouter.put('/settings', (req, res) => {
     }
   }
 
+  emitStoreEvent('settings', { action: 'updated' });
   res.json(getStoreSettings());
 });

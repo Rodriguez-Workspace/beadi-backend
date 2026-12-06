@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { db } from '../db/database.js';
+import { emitStoreEvent, registerSseClient } from '../lib/events.js';
 import { orderRateLimiter } from '../lib/rateLimit.js';
 import { getStoreSettings } from '../lib/settings.js';
 import {
@@ -14,6 +15,10 @@ export const publicRouter = Router();
 
 publicRouter.get('/health', (_req, res) => {
   res.json({ status: 'ok', service: 'beadi-backend', timestamp: new Date().toISOString() });
+});
+
+publicRouter.get('/events', (req, res) => {
+  registerSseClient(req, res);
 });
 
 publicRouter.get('/settings/public', (_req, res) => {
@@ -554,6 +559,9 @@ publicRouter.post('/orders', (req, res, next) => {
     }
 
     db.exec('COMMIT');
+
+    emitStoreEvent('products', { reason: 'order_created' });
+    emitStoreEvent('orders', { orderId, orderNumber });
 
     const whatsappUrl = buildWhatsappUrl(settings.whatsapp_number, whatsappMessage);
 
