@@ -6,12 +6,26 @@ import { z } from 'zod';
 import { db, slugify } from '../db/database.js';
 import { requireAdmin } from '../lib/auth.js';
 import { getStoreSettings } from '../lib/settings.js';
+import {
+  ECOMMERCE_LIMITS,
+  isValidImageUrl,
+  parsePositiveIntId,
+} from '../lib/validation.js';
 
 export const adminRouter = Router();
 adminRouter.use(requireAdmin);
 
 const uploadsDir = path.resolve('uploads');
 fs.mkdirSync(uploadsDir, { recursive: true });
+
+const ALLOWED_MIME = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/svg+xml',
+]);
+const ALLOWED_EXT = new Set(['.png', '.jpg', '.jpeg', '.webp', '.svg']);
 
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => {
@@ -28,8 +42,8 @@ const upload = multer({
   storage,
   limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
-    const allowed = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/svg+xml'];
-    if (allowed.includes(file.mimetype)) {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (ALLOWED_MIME.has(file.mimetype) && ALLOWED_EXT.has(ext)) {
       cb(null, true);
     } else {
       cb(new Error('Solo se permiten imágenes PNG, JPG, WEBP o SVG.'));
@@ -156,7 +170,7 @@ function mapAdminProduct(row: Record<string, unknown>) {
 }
 
 adminRouter.get('/products', (req, res) => {
-  const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+  const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 80).toLowerCase() : '';
   const collectionId = req.query.collectionId ? Number(req.query.collectionId) : null;
   const active = req.query.active;
 
@@ -167,7 +181,7 @@ adminRouter.get('/products', (req, res) => {
     conditions.push('(LOWER(p.name) LIKE ? OR LOWER(p.description) LIKE ?)');
     params.push(`%${q}%`, `%${q}%`);
   }
-  if (collectionId && !Number.isNaN(collectionId)) {
+  if (collectionId && Number.isInteger(collectionId) && collectionId > 0) {
     conditions.push('p.collection_id = ?');
     params.push(collectionId);
   }
@@ -187,23 +201,70 @@ adminRouter.get('/products', (req, res) => {
   res.json(rows.map(mapAdminProduct));
 });
 
-const productSchema = z.object({
-  name: z.string().trim().min(2, 'El nombre es obligatorio.'),
-  slug: z.string().trim().optional(),
-  description: z.string().trim().min(5, 'Agrega una descripción breve.'),
-  price: z.coerce.number().positive('El precio debe ser mayor a 0.'),
-  discountPercent: z.coerce.number().int().min(0).max(90).default(0),
-  stock: z.coerce.number().int().min(0).default(0),
-  imageUrl: z.string().trim().min(1, 'La imagen es obligatoria.'),
-  collectionId: z.coerce.number().int().positive('Selecciona una colección.'),
-  beadSize: z.enum(['MINI', 'MIDI']).default('MIDI'),
-  productType: z.enum(['FIGURE', 'DIY_KIT', 'PACK']).default('FIGURE'),
-  giftAudience: z.enum(['KIDS', 'ADULTS', 'ALL']).default('ALL'),
-  dimensions: z.string().trim().optional().default(''),
-  isBestSeller: z.boolean().default(false),
-  isFeatured: z.boolean().default(false),
-  isActive: z.boolean().default(true),
-});
+const productSchema = z
+  .object({
+    name: z
+      .string()
+      .trim()
+      .min(2, 'El nombre debe tener al menos 2 caracteres.')
+      .max(100, 'El nombre no puede superar los 100 caracteres.'),
+    slug: z.string().trim().max(120).optional(),
+    description: z
+      .string()
+      .trim()
+      .min(10, 'La descripción debe tener al menos 10 caracteres.')
+      .max(1000, 'La descripción no puede superar los 1000 caracteres.'),
+    price: z.coerce
+      .number()
+      .finite('Precio inválido.')
+      .min(ECOMMERCE_LIMITS.MIN_PRODUCT_PRICE, `El precio mínimo es S/ ${ECOMMERCE_LIMITS.MIN_PRODUCT_PRICE}.`)
+      .max(ECOMMERCE_LIMITS.MAX_PRODUCT_PRICE, `El precio máximo es S/ ${ECOMMERCE_LIMITS.MAX_PRODUCT_PRICE}.`),
+    discountPercent: z.coerce
+      .number()
+      .int('El descuento debe ser entero.')
+      .min(0, 'El descuento mínimo es 0%.')
+      .max(
+        ECOMMERCE_LIMITS.MAX_DISCOUNT_PERCENT,
+        `El descuento máximo permitido es ${ECOMMERCE_LIMITS.MAX_DISCOUNT_PERCENT}%.`
+      )
+      .default(0),
+    stock: z.coerce
+      .number()
+      .int('El stock debe ser un número entero.')
+      .min(0, 'El stock no puede ser negativo.')
+      .max(
+        ECOMMERCE_LIMITS.MAX_PRODUCT_STOCK,
+        `El stock máximo permitido es ${ECOMMERCE_LIMITS.MAX_PRODUCT_STOCK} unidades.`
+      )
+      .default(0),
+    imageUrl: z
+      .string()
+      .trim()
+      .refine(
+        isValidImageUrl,
+        'La URL de imagen debe ser una ruta /uploads/... o una URL http/https válida.'
+      ),
+    collectionId: z.coerce.number().int().positive('Selecciona una colección válida.'),
+    beadSize: z.enum(['MINI', 'MIDI']).default('MIDI'),
+    productType: z.enum(['FIGURE', 'DIY_KIT', 'PACK']).default('FIGURE'),
+    giftAudience: z.enum(['KIDS', 'ADULTS', 'ALL']).default('ALL'),
+    dimensions: z
+      .string()
+      .trim()
+      .max(50, 'Las dimensiones no pueden superar los 50 caracteres.')
+      .optional()
+      .default(''),
+    isBestSeller: z.boolean().default(false),
+    isFeatured: z.boolean().default(false),
+    isActive: z.boolean().default(true),
+  })
+  .refine(
+    (data) => Number((data.price * (1 - data.discountPercent / 100)).toFixed(2)) >= 1,
+    {
+      message: 'El precio final después del descuento debe ser al menos S/ 1.00.',
+      path: ['discountPercent'],
+    }
+  );
 
 function ensureUniqueProductSlug(baseText: string, ignoreId?: number): string {
   const base = slugify(baseText) || `producto-${Date.now()}`;
@@ -226,6 +287,14 @@ adminRouter.post('/products', (req, res) => {
   }
 
   const d = parsed.data;
+  const collectionExists = db
+    .prepare('SELECT id FROM collections WHERE id = ?')
+    .get(d.collectionId);
+  if (!collectionExists) {
+    res.status(400).json({ error: 'La colección seleccionada no existe.' });
+    return;
+  }
+
   const slug = ensureUniqueProductSlug(d.slug || d.name);
 
   const result = db
@@ -265,7 +334,12 @@ adminRouter.post('/products', (req, res) => {
 });
 
 adminRouter.put('/products/:id', (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'ID de producto inválido.' });
+    return;
+  }
+
   const existing = db.prepare('SELECT id FROM products WHERE id = ?').get(id);
   if (!existing) {
     res.status(404).json({ error: 'Producto no encontrado.' });
@@ -279,6 +353,14 @@ adminRouter.put('/products/:id', (req, res) => {
   }
 
   const d = parsed.data;
+  const collectionExists = db
+    .prepare('SELECT id FROM collections WHERE id = ?')
+    .get(d.collectionId);
+  if (!collectionExists) {
+    res.status(400).json({ error: 'La colección seleccionada no existe.' });
+    return;
+  }
+
   const slug = ensureUniqueProductSlug(d.slug || d.name, id);
 
   db.prepare(
@@ -317,7 +399,12 @@ adminRouter.put('/products/:id', (req, res) => {
 });
 
 adminRouter.patch('/products/:id/toggle', (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'ID de producto inválido.' });
+    return;
+  }
+
   const existing = db.prepare('SELECT id, is_active FROM products WHERE id = ?').get(id) as
     | { id: number; is_active: number }
     | undefined;
@@ -331,7 +418,12 @@ adminRouter.patch('/products/:id/toggle', (req, res) => {
 });
 
 adminRouter.delete('/products/:id', (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'ID de producto inválido.' });
+    return;
+  }
+
   const resDel = db.prepare('DELETE FROM products WHERE id = ?').run(id);
   if (Number(resDel.changes) === 0) {
     res.status(404).json({ error: 'Producto no encontrado.' });
@@ -356,11 +448,20 @@ adminRouter.get('/collections', (_req, res) => {
 });
 
 const collectionSchema = z.object({
-  name: z.string().trim().min(2, 'Nombre obligatorio.'),
-  slug: z.string().trim().optional(),
-  icon: z.string().trim().min(1).default('🎄'),
-  description: z.string().trim().optional().default(''),
-  sortOrder: z.coerce.number().int().default(0),
+  name: z
+    .string()
+    .trim()
+    .min(2, 'El nombre debe tener al menos 2 caracteres.')
+    .max(60, 'El nombre no puede superar los 60 caracteres.'),
+  slug: z.string().trim().max(80).optional(),
+  icon: z.string().trim().min(1, 'El icono es obligatorio.').max(8, 'Icono demasiado largo.').default('🎄'),
+  description: z
+    .string()
+    .trim()
+    .max(240, 'La descripción no puede superar los 240 caracteres.')
+    .optional()
+    .default(''),
+  sortOrder: z.coerce.number().int().min(0, 'Orden mínimo 0.').max(999, 'Orden máximo 999.').default(0),
 });
 
 function ensureUniqueCollectionSlug(baseText: string, ignoreId?: number): string {
@@ -397,7 +498,12 @@ adminRouter.post('/collections', (req, res) => {
 });
 
 adminRouter.put('/collections/:id', (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'ID de colección inválido.' });
+    return;
+  }
+
   const existing = db.prepare('SELECT id FROM collections WHERE id = ?').get(id);
   if (!existing) {
     res.status(404).json({ error: 'Colección no encontrada.' });
@@ -423,7 +529,12 @@ adminRouter.put('/collections/:id', (req, res) => {
 });
 
 adminRouter.delete('/collections/:id', (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'ID de colección inválido.' });
+    return;
+  }
+
   const countRow = db
     .prepare('SELECT COUNT(*) AS count FROM products WHERE collection_id = ?')
     .get(id) as { count: number };
@@ -446,7 +557,7 @@ adminRouter.delete('/collections/:id', (req, res) => {
 // ---- Pedidos ----
 adminRouter.get('/orders', (req, res) => {
   const status = typeof req.query.status === 'string' ? req.query.status.toUpperCase() : '';
-  const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+  const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 80).toLowerCase() : '';
 
   const conditions: string[] = ['1=1'];
   const params: unknown[] = [];
@@ -497,7 +608,12 @@ adminRouter.get('/orders', (req, res) => {
 });
 
 adminRouter.get('/orders/:id', (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'ID de pedido inválido.' });
+    return;
+  }
+
   const order = db
     .prepare(
       `SELECT id, order_number AS orderNumber, customer_name AS customerName,
@@ -535,7 +651,12 @@ const updateStatusSchema = z.object({
 });
 
 adminRouter.patch('/orders/:id/status', (req, res) => {
-  const id = Number(req.params.id);
+  const id = parsePositiveIntId(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: 'ID de pedido inválido.' });
+    return;
+  }
+
   const parsed = updateStatusSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Estado inválido.' });
@@ -552,6 +673,16 @@ adminRouter.patch('/orders/:id/status', (req, res) => {
   }
 
   const { status, restoreStock } = parsed.data;
+
+  if (order.status === 'CANCELADO' && status !== 'CANCELADO') {
+    res.status(400).json({ error: 'Un pedido cancelado no puede cambiar de estado.' });
+    return;
+  }
+
+  if (order.status === 'ENTREGADO' && status === 'CANCELADO') {
+    res.status(400).json({ error: 'Un pedido ya entregado no puede cancelarse.' });
+    return;
+  }
 
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -596,19 +727,43 @@ adminRouter.get('/settings', (_req, res) => {
 });
 
 const settingsSchema = z.object({
-  store_name: z.string().trim().min(1),
-  store_tagline: z.string().trim().min(1),
-  whatsapp_number: z.string().trim().min(8),
-  whatsapp_display: z.string().trim().min(8),
-  whatsapp_greeting: z.string().trim().min(1),
-  promo_title: z.string().trim().min(1),
-  promo_description: z.string().trim().min(1),
+  store_name: z.string().trim().min(2, 'Nombre de tienda muy corto.').max(40, 'Nombre muy largo.'),
+  store_tagline: z.string().trim().min(5, 'Eslogan muy corto.').max(120, 'Eslogan muy largo.'),
+  whatsapp_number: z
+    .string()
+    .trim()
+    .refine((v) => {
+      const digits = v.replace(/[^\d]/g, '');
+      return digits.length >= 9 && digits.length <= 15;
+    }, 'El número de WhatsApp debe tener entre 9 y 15 dígitos.'),
+  whatsapp_display: z
+    .string()
+    .trim()
+    .min(9, 'El teléfono visible debe tener al menos 9 caracteres.')
+    .max(24, 'El teléfono visible es demasiado largo.'),
+  whatsapp_greeting: z
+    .string()
+    .trim()
+    .min(5, 'El saludo debe tener al menos 5 caracteres.')
+    .max(200, 'El saludo no puede superar los 200 caracteres.'),
+  promo_title: z
+    .string()
+    .trim()
+    .min(5, 'El título promocional es muy corto.')
+    .max(100, 'El título promocional es muy largo.'),
+  promo_description: z
+    .string()
+    .trim()
+    .min(10, 'La descripción promocional es muy corta.')
+    .max(350, 'La descripción promocional es muy larga.'),
 });
 
 adminRouter.put('/settings', (req, res) => {
   const parsed = settingsSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Revisa los campos de configuración.' });
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || 'Revisa los campos de configuración.',
+    });
     return;
   }
 

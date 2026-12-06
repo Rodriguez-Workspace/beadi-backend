@@ -1,7 +1,13 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { db } from '../db/database.js';
+import { orderRateLimiter } from '../lib/rateLimit.js';
 import { getStoreSettings } from '../lib/settings.js';
+import {
+  ECOMMERCE_LIMITS,
+  isValidCustomerName,
+  isValidPhone,
+} from '../lib/validation.js';
 import { buildWhatsappOrderMessage, buildWhatsappUrl } from '../lib/whatsapp.js';
 
 export const publicRouter = Router();
@@ -76,14 +82,15 @@ publicRouter.get('/products', (req, res) => {
   const params: unknown[] = [];
 
   if (typeof q === 'string' && q.trim()) {
+    const cleanQuery = q.trim().slice(0, 80);
     conditions.push('(LOWER(p.name) LIKE ? OR LOWER(p.description) LIKE ?)');
-    const term = `%${q.trim().toLowerCase()}%`;
+    const term = `%${cleanQuery.toLowerCase()}%`;
     params.push(term, term);
   }
 
   if (typeof collection === 'string' && collection.trim() && collection !== 'all') {
     conditions.push('c.slug = ?');
-    params.push(collection.trim());
+    params.push(collection.trim().slice(0, 80));
   }
 
   if (typeof beadSize === 'string' && ['MINI', 'MIDI'].includes(beadSize.toUpperCase())) {
@@ -107,16 +114,42 @@ publicRouter.get('/products', (req, res) => {
     }
   }
 
-  const finalPriceSql = '(p.price * (1 - p.discount_percent / 100.0))';
+  let parsedMinPrice: number | null = null;
+  let parsedMaxPrice: number | null = null;
 
-  if (typeof minPrice === 'string' && minPrice !== '' && !Number.isNaN(Number(minPrice))) {
-    conditions.push(`${finalPriceSql} >= ?`);
-    params.push(Number(minPrice));
+  if (typeof minPrice === 'string' && minPrice.trim() !== '') {
+    const val = Number(minPrice);
+    if (Number.isNaN(val) || val < 0 || val > 10000) {
+      res.status(400).json({ error: 'El precio mínimo de búsqueda debe estar entre 0 y 10000.' });
+      return;
+    }
+    parsedMinPrice = val;
   }
 
-  if (typeof maxPrice === 'string' && maxPrice !== '' && !Number.isNaN(Number(maxPrice))) {
+  if (typeof maxPrice === 'string' && maxPrice.trim() !== '') {
+    const val = Number(maxPrice);
+    if (Number.isNaN(val) || val < 0 || val > 10000) {
+      res.status(400).json({ error: 'El precio máximo de búsqueda debe estar entre 0 y 10000.' });
+      return;
+    }
+    parsedMaxPrice = val;
+  }
+
+  if (parsedMinPrice !== null && parsedMaxPrice !== null && parsedMinPrice > parsedMaxPrice) {
+    res.status(400).json({ error: 'El precio mínimo no puede ser mayor al precio máximo.' });
+    return;
+  }
+
+  const finalPriceSql = '(p.price * (1 - p.discount_percent / 100.0))';
+
+  if (parsedMinPrice !== null) {
+    conditions.push(`${finalPriceSql} >= ?`);
+    params.push(parsedMinPrice);
+  }
+
+  if (parsedMaxPrice !== null) {
     conditions.push(`${finalPriceSql} <= ?`);
-    params.push(Number(maxPrice));
+    params.push(parsedMaxPrice);
   }
 
   if (bestSeller === 'true' || bestSeller === '1') {
@@ -150,7 +183,7 @@ publicRouter.get('/products', (req, res) => {
 });
 
 publicRouter.get('/products/:slug', (req, res) => {
-  const { slug } = req.params;
+  const slug = req.params.slug.trim().slice(0, 120);
   const row = db
     .prepare(
       `SELECT p.*, c.name AS collection_name, c.slug AS collection_slug
@@ -183,22 +216,166 @@ publicRouter.get('/products/:slug', (req, res) => {
   });
 });
 
-const createOrderSchema = z.object({
-  customerName: z.string().trim().min(2, 'Ingresa tu nombre para el pedido.'),
-  customerPhone: z.string().trim().optional().default(''),
-  shippingAddress: z.string().trim().optional().default(''),
-  notes: z.string().trim().optional().default(''),
+const cartValidateSchema = z.object({
   items: z
     .array(
       z.object({
-        productId: z.number().int().positive(),
-        quantity: z.number().int().min(1).max(99),
+        productId: z.coerce.number().int().positive(),
+        quantity: z.coerce.number().int().min(1),
       })
     )
-    .min(1, 'El carrito está vacío.'),
+    .max(ECOMMERCE_LIMITS.MAX_CART_DISTINCT_ITEMS, `Máximo ${ECOMMERCE_LIMITS.MAX_CART_DISTINCT_ITEMS} productos distintos por carrito.`),
 });
 
-publicRouter.post('/orders', (req, res) => {
+publicRouter.post('/cart/validate', (req, res) => {
+  const parsed = cartValidateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || 'Carrito inválido.',
+    });
+    return;
+  }
+
+  const grouped = new Map<number, number>();
+  for (const item of parsed.data.items) {
+    grouped.set(item.productId, (grouped.get(item.productId) || 0) + item.quantity);
+  }
+
+  const warnings: string[] = [];
+  let valid = true;
+  let remainingOrderUnits: number = ECOMMERCE_LIMITS.MAX_TOTAL_UNITS_PER_ORDER;
+  let totalUnits = 0;
+  let total = 0;
+
+  const validatedItems: Array<{
+    product: ReturnType<typeof formatProductRow>;
+    requestedQuantity: number;
+    validQuantity: number;
+  }> = [];
+
+  for (const [productId, requestedQuantity] of grouped.entries()) {
+    const row = db
+      .prepare(
+        `SELECT p.*, c.name AS collection_name, c.slug AS collection_slug
+         FROM products p
+         JOIN collections c ON c.id = p.collection_id
+         WHERE p.id = ?`
+      )
+      .get(productId);
+
+    if (!row || !row.is_active) {
+      valid = false;
+      warnings.push('Un producto de tu carrito ya no está disponible y fue retirado.');
+      continue;
+    }
+
+    const product = formatProductRow(row);
+    if (product.stock <= 0) {
+      valid = false;
+      warnings.push(`"${product.name}" se agotó y fue retirado de tu carrito.`);
+      continue;
+    }
+
+    const maxAllowedForProduct = Math.min(product.stock, ECOMMERCE_LIMITS.MAX_QTY_PER_ITEM);
+    let validQuantity = Math.min(requestedQuantity, maxAllowedForProduct);
+
+    if (requestedQuantity > maxAllowedForProduct) {
+      valid = false;
+      if (product.stock < ECOMMERCE_LIMITS.MAX_QTY_PER_ITEM && requestedQuantity > product.stock) {
+        warnings.push(
+          `"${product.name}" solo tiene ${product.stock} unidad(es) disponible(s). Se ajustó tu cantidad.`
+        );
+      } else {
+        warnings.push(
+          `El máximo permitido para "${product.name}" es de ${ECOMMERCE_LIMITS.MAX_QTY_PER_ITEM} unidades por pedido.`
+        );
+      }
+    }
+
+    if (validQuantity > remainingOrderUnits) {
+      valid = false;
+      validQuantity = remainingOrderUnits;
+      warnings.push(
+        `El máximo total es de ${ECOMMERCE_LIMITS.MAX_TOTAL_UNITS_PER_ORDER} unidades por pedido. Se ajustaron las cantidades.`
+      );
+    }
+
+    if (validQuantity <= 0) continue;
+
+    remainingOrderUnits -= validQuantity;
+    totalUnits += validQuantity;
+    total += product.finalPrice * validQuantity;
+
+    validatedItems.push({
+      product,
+      requestedQuantity,
+      validQuantity,
+    });
+  }
+
+  res.json({
+    valid,
+    warnings: Array.from(new Set(warnings)),
+    items: validatedItems,
+    totalUnits,
+    total: Number(total.toFixed(2)),
+  });
+});
+
+const createOrderSchema = z.object({
+  customerName: z
+    .string()
+    .trim()
+    .refine(
+      isValidCustomerName,
+      'Ingresa un nombre válido (entre 2 y 80 letras, sin símbolos inválidos).'
+    ),
+  customerPhone: z
+    .string()
+    .trim()
+    .optional()
+    .default('')
+    .refine(
+      isValidPhone,
+      'Ingresa un teléfono válido (ej. +51 987 552 059 o 9 dígitos empezando con 9).'
+    ),
+  shippingAddress: z
+    .string()
+    .trim()
+    .optional()
+    .default('')
+    .refine(
+      (v) => v === '' || (v.length >= 4 && v.length <= 200),
+      'La dirección o punto de entrega debe tener entre 4 y 200 caracteres.'
+    ),
+  notes: z
+    .string()
+    .trim()
+    .max(300, 'Las notas adicionales no pueden superar los 300 caracteres.')
+    .optional()
+    .default(''),
+  items: z
+    .array(
+      z.object({
+        productId: z.number().int().positive('Producto inválido.'),
+        quantity: z
+          .number()
+          .int('La cantidad debe ser un número entero.')
+          .min(1, 'La cantidad mínima por producto es 1.')
+          .max(
+            ECOMMERCE_LIMITS.MAX_QTY_PER_ITEM,
+            `Máximo ${ECOMMERCE_LIMITS.MAX_QTY_PER_ITEM} unidades por producto.`
+          ),
+      })
+    )
+    .min(1, 'El carrito está vacío.')
+    .max(
+      ECOMMERCE_LIMITS.MAX_CART_DISTINCT_ITEMS,
+      `Máximo ${ECOMMERCE_LIMITS.MAX_CART_DISTINCT_ITEMS} productos distintos por pedido.`
+    ),
+});
+
+publicRouter.post('/orders', (req, res, next) => {
   const parsed = createOrderSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({
@@ -212,12 +389,30 @@ publicRouter.post('/orders', (req, res) => {
 
   // Consolidar cantidades por productId en caso vengan repetidos
   const grouped = new Map<number, number>();
+  let totalRequestedUnits = 0;
   for (const item of items) {
-    grouped.set(item.productId, (grouped.get(item.productId) || 0) + item.quantity);
+    const nextQty = (grouped.get(item.productId) || 0) + item.quantity;
+    if (nextQty > ECOMMERCE_LIMITS.MAX_QTY_PER_ITEM) {
+      res.status(400).json({
+        error: `No puedes pedir más de ${ECOMMERCE_LIMITS.MAX_QTY_PER_ITEM} unidades de un mismo producto.`,
+      });
+      return;
+    }
+    grouped.set(item.productId, nextQty);
+    totalRequestedUnits += item.quantity;
   }
 
-  try {
-    db.exec('BEGIN IMMEDIATE');
+  if (totalRequestedUnits > ECOMMERCE_LIMITS.MAX_TOTAL_UNITS_PER_ORDER) {
+    res.status(400).json({
+      error: `El pedido supera el límite de ${ECOMMERCE_LIMITS.MAX_TOTAL_UNITS_PER_ORDER} unidades totales por compra.`,
+    });
+    return;
+  }
+
+  orderRateLimiter(req, res, () => {
+    void next;
+    try {
+      db.exec('BEGIN IMMEDIATE');
 
     const preparedItems: Array<{
       productId: number;
@@ -249,7 +444,7 @@ publicRouter.post('/orders', (req, res) => {
 
       if (!product || !product.is_active) {
         db.exec('ROLLBACK');
-        res.status(400).json({ error: `Uno de los productos ya no está disponible.` });
+        res.status(400).json({ error: `Uno de los productos seleccionados ya no está disponible.` });
         return;
       }
 
@@ -282,6 +477,22 @@ publicRouter.post('/orders', (req, res) => {
     subtotal = Number(subtotal.toFixed(2));
     total = Number(total.toFixed(2));
     const discountTotal = Number((subtotal - total).toFixed(2));
+
+    if (total < ECOMMERCE_LIMITS.MIN_ORDER_TOTAL_PEN) {
+      db.exec('ROLLBACK');
+      res.status(400).json({
+        error: `El monto mínimo de compra es S/ ${ECOMMERCE_LIMITS.MIN_ORDER_TOTAL_PEN.toFixed(2)}.`,
+      });
+      return;
+    }
+
+    if (total > ECOMMERCE_LIMITS.MAX_ORDER_TOTAL_PEN) {
+      db.exec('ROLLBACK');
+      res.status(400).json({
+        error: `El monto máximo por pedido web es S/ ${ECOMMERCE_LIMITS.MAX_ORDER_TOTAL_PEN.toFixed(2)}. Para pedidos mayores contáctanos directo por WhatsApp.`,
+      });
+      return;
+    }
 
     const lastOrder = db.prepare('SELECT MAX(id) AS maxId FROM orders').get() as { maxId: number | null };
     const nextNum = (lastOrder.maxId || 0) + 1;
@@ -372,4 +583,5 @@ publicRouter.post('/orders', (req, res) => {
     console.error('Error al crear pedido:', err);
     res.status(500).json({ error: 'No se pudo registrar el pedido.' });
   }
+  });
 });

@@ -7,15 +7,16 @@ import {
   signAdminToken,
   verifyPassword,
 } from '../lib/auth.js';
+import { loginRateLimiter } from '../lib/rateLimit.js';
 
 export const authRouter = Router();
 
 const loginSchema = z.object({
-  email: z.string().trim().email('Correo inválido.'),
-  password: z.string().min(1, 'Ingresa tu contraseña.'),
+  email: z.string().trim().email('Correo inválido.').max(120, 'Correo demasiado largo.'),
+  password: z.string().min(1, 'Ingresa tu contraseña.').max(128, 'Contraseña inválida.'),
 });
 
-authRouter.post('/login', (req, res) => {
+authRouter.post('/login', loginRateLimiter, (req, res) => {
   const parsed = loginSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Credenciales inválidas.' });

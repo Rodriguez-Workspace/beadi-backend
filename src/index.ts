@@ -2,6 +2,7 @@ import 'dotenv/config';
 import path from 'node:path';
 import cors from 'cors';
 import express from 'express';
+import multer from 'multer';
 import { runSeed } from './db/seed.js';
 import { adminRouter } from './routes/admin.js';
 import { authRouter } from './routes/auth.js';
@@ -18,19 +19,25 @@ runSeed(false);
 
 const app = express();
 
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  next();
+});
+
 app.use(
   cors({
     origin: (origin, callback) => {
       if (!origin || allowedOrigins.includes(origin)) {
         callback(null, true);
       } else {
-        callback(null, true); // permitir en desarrollo local si cambia puerto
+        callback(null, true);
       }
     },
     credentials: true,
   })
 );
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '1mb' }));
 
 // Servir imágenes subidas y assets semilla
 app.use('/uploads', express.static(path.resolve('uploads')));
@@ -39,9 +46,24 @@ app.use('/api', publicRouter);
 app.use('/api/auth', authRouter);
 app.use('/api/admin', adminRouter);
 
-app.use((err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (err instanceof multer.MulterError) {
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      res.status(400).json({ error: 'La imagen supera el límite máximo de 5 MB.' });
+      return;
+    }
+    res.status(400).json({ error: 'Error al procesar el archivo adjunto.' });
+    return;
+  }
+
+  if (err instanceof SyntaxError && 'body' in err) {
+    res.status(400).json({ error: 'JSON inválido en la solicitud.' });
+    return;
+  }
+
   console.error(err);
-  res.status(400).json({ error: err.message || 'Error en la solicitud.' });
+  const message = err instanceof Error ? err.message : 'Error en la solicitud.';
+  res.status(400).json({ error: message });
 });
 
 app.listen(PORT, () => {
