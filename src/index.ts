@@ -25,13 +25,15 @@ app.use((_req, res, next) => {
   next();
 });
 
+const isProd = process.env.NODE_ENV === 'production';
+
 app.use(
   cors({
     origin: (origin, callback) => {
-      if (!origin || allowedOrigins.includes(origin)) {
+      if (!origin || allowedOrigins.includes(origin) || !isProd) {
         callback(null, true);
       } else {
-        callback(null, true);
+        callback(new Error('Origen no permitido por CORS.'));
       }
     },
     credentials: true,
@@ -39,8 +41,9 @@ app.use(
 );
 app.use(express.json({ limit: '1mb' }));
 
-// Servir imágenes subidas y assets semilla
-app.use('/uploads', express.static(path.resolve('uploads')));
+// Servir imágenes semilla del repositorio y luego imágenes subidas (soporta volumen persistente)
+app.use('/uploads/seed', express.static(path.resolve('uploads/seed')));
+app.use('/uploads', express.static(path.resolve(process.env.UPLOADS_DIR || 'uploads')));
 
 app.use('/api', publicRouter);
 app.use('/api/auth', authRouter);

@@ -15,7 +15,7 @@ import {
 export const adminRouter = Router();
 adminRouter.use(requireAdmin);
 
-const uploadsDir = path.resolve('uploads');
+const uploadsDir = path.resolve(process.env.UPLOADS_DIR || 'uploads');
 fs.mkdirSync(uploadsDir, { recursive: true });
 
 const ALLOWED_MIME = new Set([
