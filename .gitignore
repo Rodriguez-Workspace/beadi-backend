@@ -3,6 +3,5 @@ dist/
 data/
 .env
 *.log
-!uploads/seed/
 uploads/*
 !uploads/seed/
