@@ -750,12 +750,14 @@ const settingsSchema = z.object({
     .string()
     .trim()
     .min(5, 'El título promocional es muy corto.')
-    .max(100, 'El título promocional es muy largo.'),
+    .max(100, 'El título promocional es muy largo.')
+    .optional(),
   promo_description: z
     .string()
     .trim()
     .min(10, 'La descripción promocional es muy corta.')
-    .max(350, 'La descripción promocional es muy larga.'),
+    .max(350, 'La descripción promocional es muy larga.')
+    .optional(),
 });
 
 adminRouter.put('/settings', (req, res) => {
@@ -776,7 +778,9 @@ adminRouter.put('/settings', (req, res) => {
     ...parsed.data,
     whatsapp_number: cleanWhatsapp || '51987552059',
   })) {
-    upsert.run(key, value);
+    if (value !== undefined) {
+      upsert.run(key, value);
+    }
   }
 
   res.json(getStoreSettings());
