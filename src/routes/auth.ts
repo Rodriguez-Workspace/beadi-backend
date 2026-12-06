@@ -2,10 +2,11 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import {
   type AppVariables,
-  ensureInitialAdmin,
   getAuthSecret,
   requireAdmin,
   signAdminToken,
+  syncConfiguredAdmin,
+  timingSafeStringEqual,
   verifyPassword,
 } from '../lib/auth';
 import { loginRateLimiter } from '../lib/rateLimit';
@@ -30,31 +31,37 @@ authRoutes.post('/login', loginRateLimiter, async (c) => {
     return c.json({ error: parsed.error.issues[0]?.message || 'Credenciales inválidas.' }, 400);
   }
 
-  await ensureInitialAdmin(c.env);
-
   const email = parsed.data.email.toLowerCase();
-  const user = await c.env.DB.prepare(
-    'SELECT id, email, password_hash, name FROM admin_users WHERE email = ?'
-  )
-    .bind(email)
-    .first<{ id: number; email: string; password_hash: string; name: string }>();
+  const configuredEmail = (c.env.ADMIN_EMAIL || 'admin@beadi.pe').trim().toLowerCase();
+  const configuredPassword = c.env.ADMIN_PASSWORD;
 
-  if (!user || !(await verifyPassword(parsed.data.password, user.password_hash))) {
-    return c.json({ error: 'Correo o contraseña incorrectos.' }, 401);
+  let adminUser: { id: number; email: string; name: string } | null = null;
+
+  if (configuredPassword) {
+    const emailMatches = email === configuredEmail;
+    const passwordMatches = await timingSafeStringEqual(parsed.data.password, configuredPassword);
+    if (!emailMatches || !passwordMatches) {
+      return c.json({ error: 'Correo o contraseña incorrectos.' }, 401);
+    }
+    adminUser = await syncConfiguredAdmin(c.env, configuredEmail, configuredPassword);
+  } else {
+    const user = await c.env.DB.prepare(
+      'SELECT id, email, password_hash, name FROM admin_users WHERE email = ?'
+    )
+      .bind(email)
+      .first<{ id: number; email: string; password_hash: string; name: string }>();
+
+    if (!user || !(await verifyPassword(parsed.data.password, user.password_hash))) {
+      return c.json({ error: 'Correo o contraseña incorrectos.' }, 401);
+    }
+    adminUser = { id: user.id, email: user.email, name: user.name };
   }
 
-  const token = await signAdminToken(
-    { id: user.id, email: user.email, name: user.name },
-    getAuthSecret(c.env)
-  );
+  const token = await signAdminToken(adminUser, getAuthSecret(c.env));
 
   return c.json({
     token,
-    admin: {
-      id: user.id,
-      email: user.email,
-      name: user.name,
-    },
+    admin: adminUser,
   });
 });
 

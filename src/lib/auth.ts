@@ -177,23 +177,55 @@ export async function verifyAdminToken(
 }
 
 /**
- * Creates the default admin user if the admin_users table is empty.
+ * Compares two strings in fixed constant time using SHA-256 digests.
  */
-export async function ensureInitialAdmin(env: Env): Promise<void> {
-  const row = await env.DB.prepare('SELECT COUNT(*) AS count FROM admin_users').first<{
-    count: number;
-  }>();
-  if (row && Number(row.count) > 0) return;
+export async function timingSafeStringEqual(a: string, b: string): Promise<boolean> {
+  const [digestA, digestB] = await Promise.all([
+    crypto.subtle.digest('SHA-256', encoder.encode(a)),
+    crypto.subtle.digest('SHA-256', encoder.encode(b)),
+  ]);
+  return constantTimeEqual(new Uint8Array(digestA), new Uint8Array(digestB));
+}
 
-  const email = (env.ADMIN_EMAIL || 'admin@beadi.pe').trim().toLowerCase();
-  const password = env.ADMIN_PASSWORD || 'beadi2026';
-  const passwordHash = await hashPassword(password);
-
-  await env.DB.prepare(
-    'INSERT OR IGNORE INTO admin_users (email, password_hash, name) VALUES (?, ?, ?)'
+/**
+ * Ensures the configured admin user exists in D1 and stays synced with ADMIN_PASSWORD.
+ */
+export async function syncConfiguredAdmin(
+  env: Env,
+  email: string,
+  password: string
+): Promise<{ id: number; email: string; name: string }> {
+  const normalizedEmail = email.trim().toLowerCase();
+  const existing = await env.DB.prepare(
+    'SELECT id, email, password_hash, name FROM admin_users WHERE email = ?'
   )
-    .bind(email, passwordHash, 'Administrador beadi')
-    .run();
+    .bind(normalizedEmail)
+    .first<{ id: number; email: string; password_hash: string; name: string }>();
+
+  if (!existing) {
+    const passwordHash = await hashPassword(password);
+    const created = await env.DB.prepare(
+      `INSERT INTO admin_users (email, password_hash, name)
+       VALUES (?, ?, ?)
+       RETURNING id, email, name`
+    )
+      .bind(normalizedEmail, passwordHash, 'Administrador beadi')
+      .first<{ id: number; email: string; name: string }>();
+    return created!;
+  }
+
+  if (!(await verifyPassword(password, existing.password_hash))) {
+    const newHash = await hashPassword(password);
+    await env.DB.prepare('UPDATE admin_users SET password_hash = ? WHERE id = ?')
+      .bind(newHash, existing.id)
+      .run();
+  }
+
+  return {
+    id: existing.id,
+    email: existing.email,
+    name: existing.name,
+  };
 }
 
 function getAuthSecret(env: Env): string {
